@@ -316,6 +316,53 @@ final class FlowTests: XCTestCase {
         shot("geteilt")
     }
 
+    /// Offener Chat: ein anderes Gerät schreibt hinein → erscheint ohne eigenes Zutun (Abgleich alle 15 s).
+    func testOpenChatReceivesEntryFromOtherDevice() throws {
+        guard let s = env["THREAD_SERVER"], let t2 = env["THREAD_TOKEN2"] else { throw XCTSkip("kein zweites Gerät") }
+        let name = "UI Empfang \(run)"
+        newRoom(group: false, name: name)
+        send("Start \(run)")
+        sleep(3)
+        // Raum-ID über das zweite Gerät herausfinden
+        var roomID: String?
+        for _ in 0..<5 where roomID == nil {
+            var since = 0, more = true
+            while more && roomID == nil {
+                var r = URLRequest(url: URL(string: s + "/api/sync?since=\(since)&limit=500")!)
+                r.setValue("Bearer " + t2, forHTTPHeaderField: "Authorization")
+                let done = expectation(description: "sync")
+                var data: Data?
+                URLSession.shared.dataTask(with: r) { d, _, _ in data = d; done.fulfill() }.resume()
+                wait(for: [done], timeout: 20)
+                more = false
+                if let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    for c in (j["changes"] as? [[String: Any]] ?? []) where (c["kind"] as? String) == "room" {
+                        if let dd = c["data"] as? [String: Any], (dd["title"] as? String) == name { roomID = dd["id"] as? String }
+                    }
+                    since = j["next"] as? Int ?? since
+                    more = j["more"] as? Bool ?? false
+                }
+            }
+            if roomID == nil { sleep(2) }
+        }
+        let room = try XCTUnwrap(roomID, "Raum auf dem Server nicht gefunden")
+        for i in 1...2 {
+            let text = "Vom anderen Gerät \(run)-\(i)"
+            let body: [String: Any] = ["ops": [["op_id": UUID().uuidString, "type": "msg.create",
+                                                "msg": ["id": UUID().uuidString.lowercased(), "room_id": room, "body": text]]]]
+            var r = URLRequest(url: URL(string: s + "/api/ops")!)
+            r.httpMethod = "POST"
+            r.setValue("Bearer " + t2, forHTTPHeaderField: "Authorization")
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let done = expectation(description: "ops")
+            URLSession.shared.dataTask(with: r) { _, _, _ in done.fulfill() }.resume()
+            wait(for: [done], timeout: 20)
+            // nichts antippen – nur warten
+            XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 40), "Eintrag \(i) vom anderen Gerät erscheint nicht von selbst")
+        }
+    }
+
     func testVoiceNote() throws {
         newRoom(group: false, name: "UI Sprachnotiz \(run)")
         app.buttons["input.mic"].tap()
