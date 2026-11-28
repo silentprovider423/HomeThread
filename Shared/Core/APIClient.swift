@@ -173,13 +173,18 @@ final class APIClient {
         var changes: [[String: Any]]
         var next: Int
         var more: Bool
+        /// der Server kann warten (`wait`), ältere Server kennen das nicht
+        var canWait = false
     }
 
-    func sync(since: Int, limit: Int = 500, room: String? = nil) async throws -> SyncPage {
+    /// `wait` > 0: der Server hält die Anfrage bis zu so viele Sekunden offen, falls es noch nichts Neues gibt.
+    func sync(since: Int, limit: Int = 500, room: String? = nil, wait: Int = 0) async throws -> SyncPage {
         var path = "/api/sync?since=\(since)&limit=\(limit)"
         if let room { path += "&room=\(room)" }
+        if wait > 0 { path += "&wait=\(wait)" }
         let d = try await send(request("GET", path)) as? [String: Any] ?? [:]
-        return SyncPage(changes: d["changes"] as? [[String: Any]] ?? [], next: d["next"] as? Int ?? since, more: d["more"] as? Bool ?? false)
+        return SyncPage(changes: d["changes"] as? [[String: Any]] ?? [], next: d["next"] as? Int ?? since,
+                        more: d["more"] as? Bool ?? false, canWait: d["wait"] as? Bool ?? false)
     }
 
     func ops(_ ops: [[String: Any]]) async throws -> [[String: Any]] {

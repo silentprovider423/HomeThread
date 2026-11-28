@@ -70,6 +70,8 @@ class DB:
         self.conn.execute("PRAGMA foreign_keys=OFF")
         self.conn.executescript(SCHEMA)
         os.chmod(path, 0o600)
+        # zuletzt vergebene Änderungsnummer (für wartende Abgleiche, ohne Datenbank-Abfrage)
+        self.seq_hint = self.max_seq()
 
     def q(self, sql, args=()):
         with self.lock:
@@ -100,6 +102,7 @@ class DB:
         cur = self.conn.execute(
             "INSERT INTO changes(kind, ref, room_id, scope_user, about_user, at) VALUES(?,?,?,?,?,?)",
             (kind, ref, room_id, scope_user, about_user, time.time()))
+        self.seq_hint = max(self.seq_hint, cur.lastrowid)
         return cur.lastrowid
 
     def max_seq(self):

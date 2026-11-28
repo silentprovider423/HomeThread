@@ -4,6 +4,7 @@
 Alle Änderungen kommen als Operationen über POST /api/ops (idempotent per op-ID, damit eine
 Offline-Warteschlange gefahrlos wiederholen darf). Abholen per GET /api/sync?since=<seq>.
 """
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -14,6 +15,7 @@ import time
 import uuid
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -800,7 +802,27 @@ def load(kind, ref):
 
 
 @app.get("/api/sync")
-def sync(since: int = 0, limit: int = 500, room: str | None = None, me=Depends(auth)):
+async def sync(since: int = 0, limit: int = 500, room: str | None = None, wait: int = 0, me=Depends(auth)):
+    """`wait` (Sekunden, höchstens 25): gibt es nichts Neues, hält der Server die Anfrage offen, bis eine Änderung für
+    diesen Nutzer eintrifft – so erscheinen Einträge anderer Geräte sofort statt erst beim nächsten Takt."""
+    res = await run_in_threadpool(_sync, since, limit, room, me)
+    wait = max(0, min(wait, 25))
+    if wait and not room and not res["changes"] and not res["more"]:
+        seen = db.seq_hint
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.25)
+            if db.seq_hint > seen:
+                seen = db.seq_hint
+                res = await run_in_threadpool(_sync, since, limit, room, me)
+                if res["changes"] or res["more"]:
+                    break
+    if wait:
+        res["wait"] = True
+    return res
+
+
+def _sync(since, limit, room, me):
     limit = max(1, min(limit, 1000))
     top = db.max_seq()
     uid = me["id"]

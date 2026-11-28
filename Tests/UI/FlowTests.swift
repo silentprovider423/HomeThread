@@ -316,7 +316,7 @@ final class FlowTests: XCTestCase {
         shot("geteilt")
     }
 
-    /// Offener Chat: ein anderes Gerät schreibt hinein → erscheint ohne eigenes Zutun (Abgleich alle 15 s).
+    /// Offener Chat: ein anderes Gerät schreibt hinein → erscheint sofort ohne eigenes Zutun (wartende Anfrage).
     func testOpenChatReceivesEntryFromOtherDevice() throws {
         guard let s = env["THREAD_SERVER"], let t2 = env["THREAD_TOKEN2"] else { throw XCTSkip("kein zweites Gerät") }
         let name = "UI Empfang \(run)"
@@ -359,7 +359,7 @@ final class FlowTests: XCTestCase {
             URLSession.shared.dataTask(with: r) { _, _, _ in done.fulfill() }.resume()
             wait(for: [done], timeout: 20)
             // nichts antippen – nur warten
-            XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 40), "Eintrag \(i) vom anderen Gerät erscheint nicht von selbst")
+            XCTAssertTrue(app.staticTexts[text].waitForExistence(timeout: 8), "Eintrag \(i) vom anderen Gerät erscheint nicht sofort")
         }
     }
 

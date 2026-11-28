@@ -183,11 +183,55 @@ final class AppModel {
         timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncSoon() }
         }
+        startWatch()
     }
 
     func stopTimer() {
         timer?.invalidate()
         timer = nil
+        stopWatch()
+    }
+
+    // MARK: Sofort-Abgleich (wartende Anfrage)
+
+    @ObservationIgnored private var watchTask: Task<Void, Never>?
+
+    /// Solange die App vorne ist, liegt eine wartende Anfrage beim Server: Er antwortet, sobald ein anderes Gerät
+    /// etwas ändert, und die App gleicht sofort ab. Der 15-s-Takt bleibt als Rückfallebene (und für ältere Server).
+    private func startWatch() {
+        guard watchTask == nil else { return }
+        watchTask = Task { [weak self] in await self?.watchLoop() }
+    }
+
+    private func stopWatch() {
+        watchTask?.cancel()
+        watchTask = nil
+    }
+
+    private func watchLoop() async {
+        var failures = 0
+        while !Task.isCancelled {
+            guard let api, let store, session != nil else { break }
+            let started = Date()
+            do {
+                let page = try await api.sync(since: store.cursor, limit: 1, wait: 25)
+                failures = 0
+                guard page.canWait else { break }   // älterer Server: nur der Takt
+                if !page.changes.isEmpty || page.more {
+                    syncSoon()
+                    if let t = syncTask { await t.value }
+                } else if Date().timeIntervalSince(started) < 1 {
+                    // sollte nicht vorkommen (Server hat nicht gewartet) – nicht im Kreis drehen
+                    try? await Task.sleep(for: .seconds(5))
+                }
+            } catch {
+                if Task.isCancelled { break }
+                failures += 1
+                try? await Task.sleep(for: .seconds(min(30, 2 * failures)))
+            }
+        }
+        // von selbst beendet (älterer Server, abgemeldet): Platz für einen späteren Neustart; abgebrochen hat stopWatch aufgeräumt
+        if !Task.isCancelled { watchTask = nil }
     }
 
     func syncSoon() {

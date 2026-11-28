@@ -523,7 +523,7 @@ def verify_sync(main, uid):
     me = {"id": uid, "device_id": None}
     since, pages, kinds = 0, 0, Counter()
     while True:
-        r = main.sync(since=since, limit=1000, room=None, me=me)
+        r = main._sync(since, 1000, None, me)
         pages += 1
         for c in r["changes"]:
             d = c["data"]

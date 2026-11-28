@@ -71,7 +71,7 @@ Everything is stored on the device first (offline-first) and synced with a small
 **Sync**
 - Local SQLite database: the app works fully offline; every change is applied locally first and queued
 - The queue is replayed when the server is reachable (idempotent operations, so retries never duplicate anything); attachments upload/download in the background
-- Sync on open, pull to refresh and every 15 s while the app is in the foreground; change log on the server (`/api/sync?since=…`), deletions arrive as tombstones
+- **Instant sync** while the app is in the foreground: the app keeps one waiting request open (`/api/sync?…&wait=25`), the server answers as soon as another device changes something – entries show up within about a second. Also on open, pull to refresh and every 15 s as a fallback (older servers without `wait` keep working with the 15 s rhythm); change log on the server (`/api/sync?since=…`), deletions arrive as tombstones
 - Conflicts: entries are append-only; edits, reactions, votes, checklist ticks and room settings are last-writer-wins per field
 
 **Account and security**

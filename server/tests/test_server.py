@@ -165,6 +165,42 @@ class ServerTests(unittest.TestCase):
         self.ops(h, {"type": "poll.close", "message_id": poll})
         self.assertEqual(self.ops(h, {"type": "vote.set", "message_id": poll, "choices": ["a"]})[0]["error"], "poll_closed")
 
+    def test_07b_sync_wait(self):
+        """Wartender Abgleich: kommt sofort zurück, sobald ein anderes Gerät etwas schreibt; sonst nach `wait`."""
+        import threading
+        h, _ = self.login()
+        h2, _ = self.login()
+        room = ident()
+        self.ops(h, {"type": "room.create", "room": {"id": room, "kind": "chat", "title": "Warten"}})
+        cur = self.c.get("/api/sync?since=0&limit=1000", headers=h2).json()["next"]
+        # nichts Neues: hält ~1 s und meldet, dass der Server warten kann
+        t0 = time.monotonic()
+        r = self.c.get(f"/api/sync?since={cur}&wait=1", headers=h2).json()
+        self.assertGreaterEqual(time.monotonic() - t0, 0.9)
+        self.assertEqual(r["changes"], [])
+        self.assertTrue(r.get("wait"))
+        # ohne wait: sofort, ohne Kennzeichen (alte Geräte)
+        self.assertNotIn("wait", self.c.get(f"/api/sync?since={cur}", headers=h2).json())
+        # anderes Gerät schreibt nach 0,5 s → Antwort kommt sofort danach, nicht erst nach 10 s
+        mid = ident()
+        writer = TestClient(main.app)
+        threading.Timer(0.5, lambda: writer.post("/api/ops", headers=h, json={"ops": [
+            {"op_id": ident(), "type": "msg.create", "msg": {"id": mid, "room_id": room, "body": "Jetzt"}}]})).start()
+        t0 = time.monotonic()
+        r = self.c.get(f"/api/sync?since={cur}&wait=10", headers=h2).json()
+        took = time.monotonic() - t0
+        self.assertLess(took, 3, took)
+        self.assertIn(mid, [c["data"]["id"] for c in r["changes"] if c["kind"] == "message"])
+        # Änderungen eines fremden Nutzers wecken zwar auf, liefern aber nichts → wartet weiter bis zum Ende
+        h3, _ = self.login("bob")
+        threading.Timer(0.3, lambda: writer.post("/api/ops", headers=h3, json={"ops": [
+            {"op_id": ident(), "type": "room.create", "room": {"id": ident(), "kind": "chat", "title": "Bob"}}]})).start()
+        cur = r["next"]
+        t0 = time.monotonic()
+        r = self.c.get(f"/api/sync?since={cur}&wait=2", headers=h2).json()
+        self.assertGreaterEqual(time.monotonic() - t0, 1.9)
+        self.assertEqual(r["changes"], [])
+
     def test_08_idempotent_ops(self):
         h, _ = self.login()
         room, op = ident(), ident()
