@@ -93,6 +93,14 @@ Everything is stored on the device first (offline-first) and synced with a small
 - iPhone with iOS 26 · Mac with macOS 15 or newer
 - To build: Xcode 26, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
+## Web app (Windows, Linux, any browser)
+
+The server also serves a full web version under `/app/` (for example `https://thread.example.com/app/`) – same account, same data, same instant sync as on iPhone and Mac. Sign in with username, password and authenticator code; the browser keeps the session as its own device (sign it out under Settings › Devices). Everything is stored in the browser first (IndexedDB), works offline and syncs when the connection is back.
+
+It covers chats and groups, text with links and formatting, photos and videos (preview with captions, viewer with zoom), files, voice notes (record and play), locations, polls, checklists, replies, reactions, stars, pins, editing with history, forwarding, multi-select, entry links, details, read aloud, reminders, search, room info with members, archive, wallpaper, export, devices and password change. In Edge or Chrome you can install it as its own window ("Install this site as an app").
+
+Plain HTML/CSS/JavaScript without a build step or third-party code (`web/`), served by the same Caddy with a strict Content-Security-Policy. Development: `python3 tools/web-dev.py --server https://your-server` serves `web/` and forwards `/api` and `/auth`.
+
 ## Install without a Mac
 
 1. Set up your server ([docs/SETUP.md](docs/SETUP.md)) and create your account with the admin command (you get a password and a QR code for your authenticator app).
@@ -146,6 +154,7 @@ Debug builds read `THREAD_SERVER` + `THREAD_TOKEN` (or `THREAD_USER`/`THREAD_PAS
 Shared/Core/  SQLite store, API client, sync engine (AppModel), media, audio, keychain/TOTP
 Shared/UI/    chat list, chat view, bubbles, input bar, composers, room info, search, settings, iPhone/Mac roots
 ShareExt/     share extension (iPhone/iPad): hands shared items to the app through the app group
+web/          web app (plain JS modules, no build step), served under /app/
 iOS/ macOS/   app entry points, Info.plist, asset catalogs
 server/       sync server (Python/FastAPI + SQLite) and Caddy, Docker Compose, server tests
 Tests/        unit tests, live tests against a test account, UI tests

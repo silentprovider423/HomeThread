@@ -1,0 +1,10 @@
+{
+  "name": "HomeThread",
+  "short_name": "HomeThread",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#151513",
+  "theme_color": "#0B734E",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

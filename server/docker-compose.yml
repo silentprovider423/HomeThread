@@ -20,6 +20,7 @@ services:
     network_mode: host          # sieht die echte Gegenstelle (wichtig für die Sperren)
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./web:/srv/web:ro           # Web-App (aus ../web kopiert)
       - caddy_data:/data
     environment:
       - HT_LISTEN=${HT_LISTEN:-:80}

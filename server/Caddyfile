@@ -12,9 +12,11 @@
 		X-Content-Type-Options nosniff
 		X-Frame-Options DENY
 		Referrer-Policy no-referrer
-		Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 		Strict-Transport-Security "max-age=31536000"
 	}
+	# Schnittstelle: nichts darf als Seite laufen; die Web-App unter /app/ hat ihre eigene Regel
+	@notweb not path /app/*
+	header @notweb Content-Security-Policy "default-src 'none'; frame-ancestors 'none'"
 	@api path /api/* /auth/*
 	handle @api {
 		reverse_proxy 127.0.0.1:8080 {
@@ -25,6 +27,20 @@
 				write_timeout 10m
 			}
 		}
+	}
+	# Web-App (Browser, z. B. am Windows-PC): /app/ – nur eigene Dateien, strenge CSP, kein Fremd-Code
+	redir / /app/ 302
+	redir /app /app/ 308
+	@web path /app/*
+	handle @web {
+		uri strip_prefix /app
+		root * /srv/web
+		header {
+			Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+			Cache-Control "no-cache"
+			Permissions-Policy "camera=(), geolocation=(self), microphone=(self)"
+		}
+		file_server
 	}
 	handle {
 		respond 404
