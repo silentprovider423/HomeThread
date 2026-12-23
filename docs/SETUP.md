@@ -27,7 +27,8 @@ curl -i http://127.0.0.1/                 # → 404, only /api and /auth exist
 | Variable | Meaning |
 |---|---|
 | `HT_TRUSTED_PROXIES` | IP addresses of your tunnel/proxy machine(s), comma separated. Only for requests from these addresses the `Cf-Connecting-Ip` header is trusted as the real visitor address (needed for the per-address lock). Leave empty if nothing sits in front. |
-| `HT_MAX_BLOB_MB` | Largest attachment in MB (default 95; Cloudflare's free plan allows 100 MB per request). |
+| `HT_MAX_BLOB_MB` | Largest attachment in a single request in MB (default 95; Cloudflare's free plan allows 100 MB per request). |
+| `HT_MAX_FILE_MB` | Largest attachment uploaded in parts in MB (default 2048). Apps from 1.5.2 send files above 4 MB in parts, so the request limit no longer applies; 1 GB always stays free on the disk. |
 | `HT_LISTEN` | Address Caddy listens on (default `:80`). |
 
 Caddy runs with `network_mode: host` so it sees the real client address; the API container is only published on `127.0.0.1:8080`.

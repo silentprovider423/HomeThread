@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 
@@ -27,6 +28,10 @@ DATA = os.environ.get("HT_DATA", "/data")
 BLOBS = os.path.join(DATA, "blobs")
 MAX_BLOB = int(os.environ.get("HT_MAX_BLOB_MB", "95")) * 1024 * 1024
 TRUSTED_PROXIES = {p.strip() for p in os.environ.get("HT_TRUSTED_PROXIES", "").split(",") if p.strip()}
+# Stückweise Uploads: Gesamtgröße je Datei, höchstens ein Stück je Anfrage, so viel Platz muss danach frei bleiben
+MAX_FILE = int(os.environ.get("HT_MAX_FILE_MB", "2048")) * 1024 * 1024
+MAX_PART = 16 * 1024 * 1024
+KEEP_FREE = 1024 * 1024 * 1024
 KINDS = {"text", "voice", "image", "video", "file", "location", "poll", "checklist"}
 ROOM_KINDS = {"chat", "group"}
 ID_RE = re.compile(r"^[A-Za-z0-9-]{8,64}$")
@@ -341,6 +346,108 @@ async def blob_put(bid: str, request: Request, me=Depends(auth)):
     db.x("INSERT INTO blobs(id, owner_id, mime, size, sha256, filename, created) VALUES(?,?,?,?,?,?,?)",
          (bid, me["id"], mime, size, h.hexdigest(), filename, now()))
     return {"id": bid, "size": size, "sha256": h.hexdigest()}
+
+
+# Stückweise hochladen: übersteht Verbindungsabbrüche und App-Wechsel, und keine Anfrage wird größer als MAX_PART
+# (Tunnel und Proxys begrenzen die Größe einer einzelnen Anfrage).
+_upload_busy: set[str] = set()
+
+
+def _upload_state(bid, uid):
+    """(schon fertig?, Upload-Zeile oder None, empfangene Bytes)"""
+    ex = db.one("SELECT * FROM blobs WHERE id=?", (bid,))
+    if ex:
+        if ex["owner_id"] != uid:
+            raise ApiError(409, "exists")
+        return True, None, ex["size"]
+    u = db.one("SELECT * FROM uploads WHERE id=?", (bid,))
+    if u and u["owner_id"] != uid:
+        raise ApiError(409, "exists")
+    p = blob_path(bid) + ".up"
+    return False, u, (os.path.getsize(p) if u and os.path.exists(p) else 0)
+
+
+@app.get("/api/blobs/{bid}/part")
+def part_get(bid: str, me=Depends(auth)):
+    done, _, got = _upload_state(check_id(bid), me["id"])
+    return {"received": got, "done": done, "max_part": MAX_PART, "max_file": MAX_FILE}
+
+
+@app.put("/api/blobs/{bid}/part")
+async def part_put(bid: str, request: Request, offset: int, total: int, me=Depends(auth)):
+    bid = check_id(bid)
+    done, u, got = _upload_state(bid, me["id"])
+    if done:
+        return {"received": got, "done": True}
+    if total < 1 or total > MAX_FILE:
+        raise ApiError(413, "too_large", max=MAX_FILE)
+    if u and u["total"] != total:
+        raise ApiError(409, "total_changed")
+    if offset != got:
+        raise ApiError(409, "offset", received=got)
+    if bid in _upload_busy:
+        raise ApiError(409, "busy", received=got)
+    p = blob_path(bid)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    if not u:
+        _drop_stale_uploads()
+        if shutil.disk_usage(BLOBS).free - total < KEEP_FREE:
+            raise ApiError(413, "no_space")
+        from urllib.parse import unquote
+        mime = (request.headers.get("content-type") or "application/octet-stream")[:100]
+        filename = unquote(request.headers.get("x-filename", ""))[:200].replace("/", "_")
+        open(p + ".up", "wb").close()
+        db.x("INSERT INTO uploads(id, owner_id, total, mime, filename, updated) VALUES(?,?,?,?,?,?)",
+             (bid, me["id"], total, mime, filename, now()))
+        u = db.one("SELECT * FROM uploads WHERE id=?", (bid,))
+    _upload_busy.add(bid)
+    size = got
+    try:
+        with open(p + ".up", "r+b") as f:
+            f.seek(got)
+            try:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > total or size - got > MAX_PART:
+                        raise ApiError(413, "part_too_large", max=MAX_PART)
+                    f.write(chunk)
+            except BaseException:
+                # halbes Stück verwerfen: „empfangen“ zählt nur ganze Stücke
+                f.truncate(got)
+                raise
+        db.x("UPDATE uploads SET updated=? WHERE id=?", (now(), bid))
+        if size < total:
+            return {"received": size, "done": False}
+
+        def finish():
+            h = hashlib.sha256()
+            with open(p + ".up", "rb") as f:
+                while b := f.read(1024 * 1024):
+                    h.update(b)
+            return h.hexdigest()
+        sha = await run_in_threadpool(finish)
+        want = request.headers.get("x-sha256", "").lower()
+        if want and want != sha:
+            os.remove(p + ".up")
+            db.x("DELETE FROM uploads WHERE id=?", (bid,))
+            raise ApiError(422, "checksum")
+        os.replace(p + ".up", p)
+        with db.tx():
+            db.x("INSERT INTO blobs(id, owner_id, mime, size, sha256, filename, created) VALUES(?,?,?,?,?,?,?)",
+                 (bid, me["id"], u["mime"], total, sha, u["filename"], now()))
+            db.x("DELETE FROM uploads WHERE id=?", (bid,))
+        return {"received": total, "done": True, "sha256": sha}
+    finally:
+        _upload_busy.discard(bid)
+
+
+def _drop_stale_uploads(days=14):
+    for r in db.q("SELECT id FROM uploads WHERE updated<?", (now() - days * 86400,)):
+        try:
+            os.remove(blob_path(r["id"]) + ".up")
+        except FileNotFoundError:
+            pass
+        db.x("DELETE FROM uploads WHERE id=?", (r["id"],))
 
 
 def save_blob(bid, owner_id, data, mime, filename=""):
@@ -819,7 +926,21 @@ async def sync(since: int = 0, limit: int = 500, room: str | None = None, wait: 
                     break
     if wait:
         res["wait"] = True
+        # Bremse: Fragt ein Gerät immer wieder ab demselben Stand, obwohl es dort Neues gibt, holt es gerade nichts ab
+        # (z. B. weil sein Abgleich hängt) – dann nicht sofort antworten, sonst dreht es sich ungebremst im Kreis.
+        last = _wait_last.get(me["device_id"])
+        if res["changes"] and last and last[0] == since and time.monotonic() - last[1] < 30:
+            await asyncio.sleep(min(wait, 5))
+        if res["changes"]:
+            _wait_last[me["device_id"]] = (since, time.monotonic())
+        else:
+            _wait_last.pop(me["device_id"], None)
+        if len(_wait_last) > 5000:
+            _wait_last.clear()
     return res
+
+
+_wait_last: dict[str, tuple[int, float]] = {}
 
 
 def _sync(since, limit, room, me):

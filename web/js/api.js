@@ -1,11 +1,15 @@
 // Server-Schnittstelle (dieselbe wie iPhone/Mac): /auth/*, /api/*. Die Web-App liegt auf derselben Adresse.
 
+import { sha256Hex } from './util.js';
+
 export class ApiError extends Error {
   constructor(status, code, extra = {}) {
     super(code || 'error_' + status);
     this.status = status; this.code = code; this.extra = extra;
   }
   get network() { return this.status === 0; }
+  // geht vermutlich von selbst vorbei – alles andere bleibt ein Fehler
+  get temporary() { return this.status === 0 || this.status >= 500 || [408, 422, 425, 429].includes(this.status) || this.code === 'busy' || this.code === 'offset'; }
 }
 
 const MESSAGES = {
@@ -17,7 +21,8 @@ const MESSAGES = {
   not_owner: 'Nur die Person, die den Raum angelegt hat, darf das.',
   not_author: 'Nur der Verfasser darf das.',
   poll_closed: 'Die Abstimmung ist beendet.',
-  too_large: 'Die Datei ist zu groß.',
+  too_large: 'Die Datei ist zu groß für den Server.',
+  no_space: 'Auf dem Server ist nicht genug Platz.',
 };
 export function errorText(e) {
   if (!(e instanceof ApiError)) return String(e?.message || e);
@@ -79,8 +84,38 @@ export class Api {
   putBlob(id, blob, mime, filename, sha) {
     return this.req('PUT', '/api/blobs/' + id, {
       body: blob,
-      headers: { 'Content-Type': mime || 'application/octet-stream', 'X-Filename': encodeURIComponent(filename || ''), 'X-Sha256': sha },
+      headers: { 'Content-Type': mime || 'application/octet-stream', 'X-Filename': encodeURIComponent(filename || ''), ...(sha ? { 'X-Sha256': sha } : {}) },
     });
+  }
+
+  // Große Dateien in Stücken: nach einem Abbruch geht es dort weiter, wo der Server aufgehört hat
+  async uploadFile(id, blob, mime, filename, onProgress) {
+    const PART = 4 * 1024 * 1024;
+    if (blob.size <= PART) return this.putBlob(id, blob, mime, filename, await sha256Hex(blob));
+    let offset;
+    try {
+      const st = await this.req('GET', `/api/blobs/${id}/part`);
+      if (st.done) return;
+      offset = st.received;
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 404 || e.status === 405)) return this.putBlob(id, blob, mime, filename, '');
+      throw e;
+    }
+    for (let mismatches = 0; ;) {
+      onProgress?.(offset / blob.size);
+      try {
+        const r = await this.req('PUT', `/api/blobs/${id}/part?offset=${offset}&total=${blob.size}`, {
+          body: blob.slice(offset, offset + PART),
+          headers: { 'Content-Type': mime || 'application/octet-stream', 'X-Filename': encodeURIComponent(filename || '') } });
+        if (r.done) return;
+        if (r.received <= offset) throw new ApiError(500, 'no_progress');
+        offset = r.received; mismatches = 0;
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.status !== 409 || e.extra.received == null || ++mismatches > 5) throw e;
+        if (e.extra.received === offset) await new Promise((r) => setTimeout(r, 2000));
+        offset = e.extra.received;
+      }
+    }
   }
 
   async getBlob(id) {

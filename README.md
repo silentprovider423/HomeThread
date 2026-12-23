@@ -41,7 +41,7 @@ Everything is stored on the device first (offline-first) and synced with a small
 - **Recent photos** right in the attach sheet (iPhone): tap a few, *Continue*, done
 - **Link previews**: a card with title, picture and site under entries with a web link (fetched on the device, cached; can be turned off in Settings)
 - **Share from other apps** (iPhone/iPad): *HomeThread* in the share sheet of Safari, Maps, Photos, Files … – choose a chat, add a comment; it is added the next time you open HomeThread
-- **Files** of any type (Quick Look preview)
+- **Files** of any type (Quick Look preview); folders are packed as ZIP. Large files upload in parts with progress, continue where they stopped after an interruption (up to 2 GB), and never hold up your texts
 - **Location** (current location or a pin on the map, with a name; static map preview, opens in Maps)
 - **Polls** (single or multiple choice, live results or hidden until closed, end poll, winner marked)
 - **Checklists** (tick off, add items inline, hide done items)

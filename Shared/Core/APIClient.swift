@@ -9,6 +9,9 @@ struct APIError: Error, LocalizedError, Equatable {
 
     static let offline = APIError(status: 0, code: "offline")
 
+    /// geht vermutlich von selbst vorbei (Netz weg, Server kurz weg, gedrosselt) – alles andere bleibt ein Fehler
+    var isTemporary: Bool { isNetwork || [408, 422, 425, 429].contains(status) || code == "busy" || code == "offset" }
+
     var isNetwork: Bool { status == 0 || status >= 500 || status == 502 || status == 503 }
 
     var errorDescription: String? {
@@ -23,7 +26,8 @@ struct APIError: Error, LocalizedError, Equatable {
         case "rate_limited": return String(localized: "Zu viele Anfragen – bitte kurz warten.")
         case "unauthorized": return String(localized: "Anmeldung abgelaufen oder Gerät abgemeldet.")
         case "weak_password": return String(localized: "Das Passwort braucht mindestens 12 Zeichen.")
-        case "too_large": return String(localized: "Die Datei ist zu groß (höchstens 95 MB).")
+        case "too_large": return String(localized: "Die Datei ist zu groß für den Server.")
+        case "no_space": return String(localized: "Auf dem Server ist nicht genug Platz.")
         case "not_https": return String(localized: "Außerhalb des Heimnetzes nur mit https:// möglich.")
         case "bad_url": return String(localized: "Die Server-Adresse ist ungültig.")
         default: return String(localized: "Serverfehler (\(status)): \(code)")
@@ -42,6 +46,7 @@ final class APIClient {
     let base: URL
     var token: String?
     private let session: URLSession
+    private let transfers: URLSession
 
     init(base: URL, token: String? = nil) {
         self.base = base
@@ -52,6 +57,13 @@ final class APIClient {
         cfg.waitsForConnectivity = false
         cfg.httpAdditionalHeaders = ["User-Agent": "HomeThread/1.0"]
         session = URLSession(configuration: cfg)
+        // Dateien: eigene Verbindung ohne 10-Minuten-Grenze (30–60 s ohne jeden Fortschritt = abgebrochen)
+        let t = URLSessionConfiguration.default
+        t.timeoutIntervalForRequest = 60
+        t.timeoutIntervalForResource = 6 * 3600
+        t.waitsForConnectivity = false
+        t.httpAdditionalHeaders = cfg.httpAdditionalHeaders
+        transfers = URLSession(configuration: t)
     }
 
     /// Adresse prüfen: https Pflicht, außer für Heimnetz-Adressen (192.168.x, 10.x, *.local, localhost …).
@@ -198,18 +210,67 @@ final class APIClient {
         r.setValue(filename.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "", forHTTPHeaderField: "X-Filename")
         let data: Data, resp: URLResponse
         do {
-            (data, resp) = try await session.upload(for: r, fromFile: file)
+            (data, resp) = try await transfers.upload(for: r, fromFile: file)
         } catch {
             throw APIError.offline
         }
         _ = try decode(data, resp)
     }
 
+    nonisolated static let partSize = 4 * 1024 * 1024
+
+    /// Datei hochladen: große in Stücken – nach einem Abbruch geht es dort weiter, wo der Server aufgehört hat.
+    /// Ältere Server kennen das nicht, dort geht die Datei in einem Stück hoch.
+    func uploadFile(id: String, file: URL, mime: String, filename: String, progress: @escaping @MainActor (Double) -> Void) async throws {
+        let size = ((try? FileManager.default.attributesOfItem(atPath: file.path)[.size]) as? NSNumber)?.intValue ?? 0
+        if size <= Self.partSize { return try await putBlob(id: id, file: file, mime: mime, filename: filename) }
+        var offset: Int
+        do {
+            let st = try await send(request("GET", "/api/blobs/\(id)/part")) as? [String: Any] ?? [:]
+            if st["done"] as? Bool == true { return }
+            offset = st["received"] as? Int ?? 0
+        } catch let e as APIError where e.status == 404 || e.status == 405 {
+            return try await putBlob(id: id, file: file, mime: mime, filename: filename)
+        }
+        let name = filename.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        var mismatches = 0
+        while true {
+            try Task.checkCancellation()
+            await progress(Double(offset) / Double(size))
+            let start = offset
+            let chunk = try await Task.detached {
+                let h = try FileHandle(forReadingFrom: file)
+                defer { try? h.close() }
+                try h.seek(toOffset: UInt64(start))
+                return try h.read(upToCount: Self.partSize) ?? Data()
+            }.value
+            var r = request("PUT", "/api/blobs/\(id)/part?offset=\(offset)&total=\(size)")
+            r.setValue(mime, forHTTPHeaderField: "Content-Type")
+            r.setValue(name, forHTTPHeaderField: "X-Filename")
+            let data: Data, resp: URLResponse
+            do { (data, resp) = try await transfers.upload(for: r, from: chunk) } catch { throw APIError.offline }
+            // anderer Stand beim Server (z. B. Antwort ging verloren): dort weitermachen
+            if (resp as? HTTPURLResponse)?.statusCode == 409,
+               let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any], let got = d["received"] as? Int, mismatches < 5 {
+                mismatches += 1
+                if got == offset { try await Task.sleep(for: .seconds(2)) }
+                offset = got
+                continue
+            }
+            let d = try decode(data, resp) as? [String: Any] ?? [:]
+            if d["done"] as? Bool == true { return }
+            let got = d["received"] as? Int ?? offset
+            guard got > offset else { throw APIError(status: 500, code: "no_progress") }
+            offset = got
+            mismatches = 0
+        }
+    }
+
     func getBlob(id: String, to dest: URL) async throws {
         let r = request("GET", "/api/blobs/\(id)")
         let tmp: URL, resp: URLResponse
         do {
-            (tmp, resp) = try await session.download(for: r)
+            (tmp, resp) = try await transfers.download(for: r)
         } catch {
             throw APIError.offline
         }

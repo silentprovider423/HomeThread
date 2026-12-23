@@ -220,6 +220,10 @@ struct MessageBubble: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Erneut versuchen"))
             } else if mine && message.pending {
+                if let a = message.attachment, let p = model.uploadProgress[a] {
+                    Text(p, format: .percent.precision(.fractionLength(0))).monospacedDigit()
+                        .accessibilityLabel(Text("Wird hochgeladen"))
+                }
                 Image(systemName: "clock").accessibilityLabel(Text("wartet auf Abgleich"))
             }
         }

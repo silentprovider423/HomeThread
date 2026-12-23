@@ -5,6 +5,8 @@ Aufruf nach einem iOS- und einem Mac-Build:  python3 tools/strings.py   (meldet 
 import glob, json, os, sys
 
 EN = {
+    "Auf dem Server ist nicht genug Platz.": "There isn't enough space on the server.", "Die Datei ist zu groß für den Server.": "The file is too large for the server.",
+    "Wird hochgeladen": "Uploading",
     "%lld Dateien": "%lld Files", "%lld Fotos": "%lld Photos", "%lld Videos": "%lld Videos", "1 Datei": "1 File", "1 Foto": "1 Photo",
     "1 Video": "1 Video", "Bitte HomeThread einmal öffnen, damit die Chats hier erscheinen.": "Open HomeThread once so your chats appear here.",
     "Bitte HomeThread einmal öffnen.": "Please open HomeThread once.", "Chat wählen": "Choose a Chat", "Chats durchsuchen": "Search Chats",

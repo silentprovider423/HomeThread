@@ -93,8 +93,8 @@ final class LiveServerTests: XCTestCase {
         let (me, _) = try await c.me()
         XCTAssertFalse(me.id.isEmpty)
         _ = try await c.sync(since: 0, limit: 5)
-        // Alles außer /api und /auth ist gesperrt
-        let (_, resp) = try await URLSession.shared.data(from: URL(string: pub + "/")!)
+        // Alles außer /api, /auth und der Web-App (/app/) ist gesperrt
+        let (_, resp) = try await URLSession.shared.data(from: URL(string: pub + "/irgendwas")!)
         XCTAssertNotEqual((resp as? HTTPURLResponse)?.statusCode, 200)
         let (_, resp2) = try await URLSession.shared.data(from: URL(string: pub + "/api/sync")!)
         XCTAssertEqual((resp2 as? HTTPURLResponse)?.statusCode, 401)
@@ -106,8 +106,8 @@ final class LiveServerTests: XCTestCase {
         let a = AppModel(), b = AppModel()
         try await a.loginWithToken(server: s, token: t1, reset: true)
         try await b.loginWithToken(server: s, token: t2, reset: true)
-        await a.syncNow()
-        await b.syncNow()
+        await a.syncWithFiles()
+        await b.syncWithFiles()
 
         let title = "Sync-Test \(Int.random(in: 1000...9999))"
         let room = try XCTUnwrap(a.createRoom(kind: .chat, title: title))
@@ -120,12 +120,12 @@ final class LiveServerTests: XCTestCase {
         let voice = try Self.makeVoice()
         a.sendVoice(room: room, url: voice, duration: 1.0, wave: [0.2, 0.8, 0.4])
         a.sendChecklist(room: room, title: "Liste", items: ["Eins", "Zwei"])
-        await a.syncNow()
+        await a.syncWithFiles()
         XCTAssertEqual(a.pending, 0)
         XCTAssertEqual(a.store?.messages(room: room, limit: 10).filter(\.pending).count, 0)
 
-        await b.syncNow()
-        await b.syncNow()  // zweiter Lauf lädt die Vorschauen
+        await b.syncWithFiles()
+        await b.syncWithFiles()  // zweiter Lauf lädt die Vorschauen
         let bRoom = try XCTUnwrap(b.store?.room(room))
         XCTAssertEqual(bRoom.title, title)
         let msgs = b.store?.messages(room: room, limit: 10) ?? []
@@ -155,27 +155,103 @@ final class LiveServerTests: XCTestCase {
         // B hakt ab und reagiert, A sieht es
         b.toggleItem(items[0])
         b.toggleReaction(msgs[0], emoji: "❤️")
-        await b.syncNow()
-        await a.syncNow()
+        await b.syncWithFiles()
+        await a.syncWithFiles()
         XCTAssertEqual(a.store?.items(message: msgs.last!.id).first?.done, true)
         XCTAssertEqual(a.store?.reactions(room: room, me: a.me)[msgs[0].id]?.first?.emoji, "❤️")
 
         // A löscht den Raum, B auch weg
         a.deleteRoom(room)
-        await a.syncNow()
-        await b.syncNow()
+        await a.syncWithFiles()
+        await b.syncWithFiles()
         XCTAssertNil(b.store?.room(room))
         await a.signOut(revoke: false)
         await b.signOut(revoke: false)
     }
 
     /// „Weiterleiten“: Kopie in einen anderen Raum, Anhänge als eigene Dateien (Löschen des Originals trifft die Kopie nicht).
+    /// Der Fall vom 23.12.: Ein Ordner in der Warteschlange (so, wie ihn alte Versionen abgelegt haben) und ein großes Archiv
+    /// dürfen Texte und das Abholen nicht aufhalten; der Ordner kommt als ZIP an, das Archiv in Stücken und unverändert.
+    @MainActor func testFolderAndBigFileNeverBlockTexts() async throws {
+        let c = try client("THREAD_TOKEN", server: env["THREAD_PUBLIC_SERVER"].flatMap { $0.isEmpty ? nil : $0 })
+        let b = try client("THREAD_TOKEN2")
+        let model = AppModel()
+        try await model.loginWithToken(server: c.base.absoluteString, token: env["THREAD_TOKEN"]!, reset: true)
+        await model.syncNow()
+        let room = try XCTUnwrap(model.createRoom(kind: .chat, title: "Unit-Test Upload"))
+        await model.syncNow()
+        let start = try await b.me().1
+        _ = start
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let folder = tmp.appendingPathComponent("0-test results")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("Befund".utf8).write(to: folder.appendingPathComponent("a.txt"))
+        let big = tmp.appendingPathComponent("gross.zip")
+        let bytes = Data((0..<12_000_000).map { _ in UInt8.random(in: 0...255) })
+        try bytes.write(to: big)
+        // Altbestand nachstellen: Ordner liegt roh in der Ablage und wartet
+        let store = try XCTUnwrap(model.store)
+        let fid = newID(), mid = newID()
+        _ = try store.importFile(folder, id: fid, name: "0-test results", mime: "application/octet-stream")
+        store.enqueueUpload(id: fid)
+        let pl: [String: Any] = ["filename": "0-test results", "size": 544]
+        try store.db.run("INSERT INTO messages(id, room_id, author_id, device_id, kind, body, payload, attachment, created_at, pending) VALUES(?,?,?,?,?,?,?,?,?,1)",
+                         mid, room, model.me, model.myDevice, "file", "", #"{"filename":"0-test results","size":544}"#, fid, Date())
+        store.enqueue(op: ["type": "msg.create", "msg": ["id": mid, "room_id": room, "kind": "file", "body": "", "payload": pl,
+                                                         "attachment": fid, "created_at": Date().timeIntervalSince1970] as [String: Any]])
+        await model.addFile(room: room, url: big)
+        model.sendText(room: room, "Text hinter der grossen Datei", replyTo: nil)
+        let t0 = Date()
+        await model.syncNow()
+        func onServer() async throws -> [[String: Any]] {
+            try await b.sync(since: 0, limit: 1000, room: room).changes.filter { $0["kind"] as? String == "message" }.compactMap { $0["data"] as? [String: Any] }
+        }
+        // Text ist sofort da, obwohl die Dateien noch laufen
+        let first = try await onServer()
+        XCTAssertTrue(first.contains { $0["body"] as? String == "Text hinter der grossen Datei" })
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 6)
+        let mine = store.db.one("SELECT pending FROM messages WHERE body='Text hinter der grossen Datei'")
+        XCTAssertEqual(mine?.int("pending"), 0, "eigene Bestätigung abgeholt")
+        // beide Dateien kommen von selbst nach
+        for _ in 0..<45 where store.pendingCount > 0 { try await Task.sleep(for: .seconds(1)) }
+        await model.syncNow()
+        XCTAssertEqual(store.pendingCount, 0)
+        let all = try await onServer()
+        let names = all.compactMap { ($0["payload"] as? [String: Any])?["filename"] as? String }
+        XCTAssertEqual(Set(names), ["0-test results.zip", "gross.zip"])
+        let att = try XCTUnwrap(all.first { ($0["payload"] as? [String: Any])?["filename"] as? String == "gross.zip" }?["attachment"] as? String)
+        let dest = tmp.appendingPathComponent("zurueck.zip")
+        try await b.getBlob(id: att, to: dest)
+        XCTAssertEqual(try Data(contentsOf: dest), bytes)
+        let zip = tmp.appendingPathComponent("ordner.zip")
+        try await b.getBlob(id: fid, to: zip)
+        XCTAssertEqual(try Data(contentsOf: zip).prefix(2), Data("PK".utf8))
+        model.deleteRoom(room)
+        await model.syncNow()
+        try? FileManager.default.removeItem(at: tmp)
+    }
+
+    /// Datei, die der Server endgültig ablehnt: Eintrag wird als Fehler markiert, der Rest läuft weiter.
+    @MainActor func testSendableOpsSkipOnlyWhatWaits() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try LocalStore(root: dir)
+        store.enqueueUpload(id: "datei-1")
+        store.enqueue(op: ["type": "msg.create", "msg": ["id": "m1", "room_id": "r", "attachment": "datei-1"]])
+        store.enqueue(op: ["type": "reaction.set", "message_id": "m1", "emoji": "x"])   // baut auf m1 auf → wartet
+        store.enqueue(op: ["type": "msg.create", "msg": ["id": "m2", "room_id": "r", "body": "frei"]])
+        XCTAssertEqual(store.sendableOps(limit: 10).compactMap { ($0.op["msg"] as? [String: Any])?["id"] as? String }, ["m2"])
+        XCTAssertEqual(store.sendableOps(limit: 10).count, 1)
+        store.finishUpload(id: "datei-1", uploaded: true)
+        XCTAssertEqual(store.sendableOps(limit: 10).count, 3)
+    }
+
     @MainActor func testForwardCopiesEntriesAndFiles() async throws {
         guard let s = env["THREAD_SERVER"], let t1 = env["THREAD_TOKEN"], let t2 = env["THREAD_TOKEN2"] else { throw XCTSkip("kein Server") }
         let a = AppModel(), b = AppModel()
         try await a.loginWithToken(server: s, token: t1, reset: true)
         try await b.loginWithToken(server: s, token: t2, reset: true)
-        await a.syncNow()
+        await a.syncWithFiles()
         let n = Int.random(in: 1000...9999)
         let from = try XCTUnwrap(a.createRoom(kind: .chat, title: "Weiterleiten-Quelle \(n)"))
         let to = try XCTUnwrap(a.createRoom(kind: .chat, title: "Weiterleiten-Ziel \(n)"))
@@ -206,17 +282,17 @@ final class LiveServerTests: XCTestCase {
         // Original-Bild löschen: die Kopie behält ihre Datei
         a.deleteMessage(originals[1])
         XCTAssertNotNil(a.store?.fileURL(try XCTUnwrap(copies[1].attachment)))
-        await a.syncNow()
+        await a.syncWithFiles()
         XCTAssertEqual(a.pending, 0, "ein vor dem Abgleich gelöschter Eintrag mit Datei darf die Warteschlange nicht blockieren")
-        await b.syncNow()
-        await b.syncNow()
+        await b.syncWithFiles()
+        await b.syncWithFiles()
         let seen = b.store?.messages(room: to, limit: 10) ?? []
         XCTAssertEqual(seen.map(\.kind), [.text, .image, .checklist, .poll])
         XCTAssertNotNil(b.store?.fileURL(try XCTUnwrap(seen[1].thumb)), "Vorschau der Kopie kommt auf dem zweiten Gerät an")
 
         a.deleteRoom(from)
         a.deleteRoom(to)
-        await a.syncNow()
+        await a.syncWithFiles()
         await a.signOut(revoke: false)
         await b.signOut(revoke: false)
     }

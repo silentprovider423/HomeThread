@@ -1107,6 +1107,22 @@
         }
       }
     },
+    "Auf dem Server ist nicht genug Platz.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auf dem Server ist nicht genug Platz."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "There isn't enough space on the server."
+          }
+        }
+      }
+    },
     "Aus": {
       "localizations": {
         "de": {
@@ -1999,6 +2015,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "The file is too large (95 MB max)."
+          }
+        }
+      }
+    },
+    "Die Datei ist zu groß für den Server.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Datei ist zu groß für den Server."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file is too large for the server."
           }
         }
       }
@@ -5455,6 +5487,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Will be added to the chat the next time you open HomeThread."
+          }
+        }
+      }
+    },
+    "Wird hochgeladen": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wird hochgeladen"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uploading"
           }
         }
       }

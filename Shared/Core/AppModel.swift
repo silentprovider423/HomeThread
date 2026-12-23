@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 import Network
 import Observation
 import SwiftUI
@@ -160,6 +163,8 @@ final class AppModel {
     func signOut(revoke: Bool = true, reason: String? = nil) async {
         stopTimer()
         syncTask?.cancel()
+        uploadTask?.cancel(); uploadPause?.cancel(); uploadTask = nil
+        downloadTask?.cancel(); downloadTask = nil
         if revoke { try? await api?.logout() }
         await SpotlightIndex.clear(store)
         #if os(iOS)
@@ -213,17 +218,22 @@ final class AppModel {
         while !Task.isCancelled {
             guard let api, let store, session != nil else { break }
             let started = Date()
+            let since = store.cursor
             do {
-                let page = try await api.sync(since: store.cursor, limit: 1, wait: 25)
-                failures = 0
+                let page = try await api.sync(since: since, limit: 1, wait: 25)
                 guard page.canWait else { break }   // älterer Server: nur der Takt
                 if !page.changes.isEmpty || page.more {
                     syncSoon()
                     if let t = syncTask { await t.value }
+                    // Abgleich kam nicht voran: nicht sofort wieder fragen, sonst dreht es sich im Kreis
+                    if store.cursor == since {
+                        failures += 1
+                        try? await Task.sleep(for: .seconds(min(30, 3 * failures)))
+                    } else { failures = 0 }
                 } else if Date().timeIntervalSince(started) < 1 {
                     // sollte nicht vorkommen (Server hat nicht gewartet) – nicht im Kreis drehen
                     try? await Task.sleep(for: .seconds(5))
-                }
+                } else { failures = 0 }
             } catch {
                 if Task.isCancelled { break }
                 failures += 1
@@ -246,6 +256,19 @@ final class AppModel {
         await syncTask?.value
     }
 
+    #if DEBUG
+    /// Tests: abgleichen und warten, bis auch alle Dateien hoch- und heruntergeladen sind
+    func syncWithFiles() async {
+        for _ in 0..<5 {
+            await syncNow()
+            let busy = uploadTask != nil || downloadTask != nil
+            await uploadTask?.value
+            await downloadTask?.value
+            if !busy && pending == 0 { return }
+        }
+    }
+    #endif
+
     private func runSync() async {
         defer { syncTask = nil }
         repeat {
@@ -259,12 +282,16 @@ final class AppModel {
         syncState = .syncing
         let before = store.pendingCount
         do {
-            try await push(api, store)
+            // Abholen läuft immer – auch wenn das Senden gerade scheitert (früher blieb dann alles stehen)
+            var pushError: Error?
+            do { try await push(api, store) } catch let e as APIError where e.code != "unauthorized" { pushError = e }
             try await pull(api, store)
+            startUploads()
+            startDownloads()
+            if let pushError { throw pushError }
             lastSync = .now
             syncState = .idle
             if users.isEmpty || Int.random(in: 0..<20) == 0 { await refreshUsersAndDevices() }
-            await downloadMissing(api, store)
             await SpotlightIndex.refresh(store)
         } catch let e as APIError {
             if e.code == "unauthorized" {
@@ -295,45 +322,121 @@ final class AppModel {
         }
     }
 
-    /// Warteschlange abarbeiten: erst Dateien hoch, dann Operationen gebündelt.
+    /// Wartende Operationen senden. Dateien laufen in einer eigenen Spur (`startUploads`); nur was eine noch nicht
+    /// hochgeladene Datei braucht – oder auf so einem Eintrag aufbaut – wartet, alles andere geht sofort raus.
     private func push(_ api: APIClient, _ store: LocalStore) async throws {
         while true {
-            let rows = store.db.query("SELECT * FROM outbox ORDER BY n LIMIT 50")
-            guard let first = rows.first else { return }
-            if first.s("kind") == "blob" {
-                let id = first.s("body")
-                if let f = store.db.one("SELECT * FROM files WHERE id=?", id), let url = store.fileURL(id) {
-                    try await api.putBlob(id: id, file: url, mime: f.s("mime"), filename: f.s("name"))
-                    try? store.db.run("UPDATE files SET uploaded=1 WHERE id=?", id)
-                }
-                try? store.db.run("DELETE FROM outbox WHERE n=?", first.int("n"))
-                pending = store.pendingCount
-                continue
-            }
-            // zusammenhängende Operationen bis zur nächsten Datei
-            var batch: [Row] = []
-            for r in rows { if r.s("kind") == "op" { batch.append(r) } else { break } }
-            let ops = batch.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.s("body").utf8))) as? [String: Any] }
-            let results = try await api.ops(ops)
+            let batch = store.sendableOps(limit: 50)
+            if batch.isEmpty { return }
+            let results = try await api.ops(batch.map(\.op))
             var byID: [String: [String: Any]] = [:]
             for r in results { if let id = r["op_id"] as? String { byID[id] = r } }
-            var retryLater = false
+            var progressed = false
             pushedSomething = true
-            for (row, op) in zip(batch, ops) {
-                let res = byID[row.s("op_id")] ?? [:]
+            for (n, op) in batch {
+                guard let res = byID[op["op_id"] as? String ?? ""] else { continue }
                 let ok = res["ok"] as? Bool ?? false
                 let code = res["error"] as? String ?? ""
-                // Datei fehlt auf dem Server: später noch einmal – außer sie liegt auch hier nicht mehr (dann nie)
+                // Datei fehlt auf dem Server, liegt aber noch hier: erneut hochladen, der Eintrag wartet so lange
                 if !ok && code == "blob_missing", Self.hasLocalFiles(op, store) {
-                    retryLater = true
-                    try? store.db.run("UPDATE outbox SET attempts=attempts+1, last_error=? WHERE n=?", code, row.int("n"))
-                    break
+                    for f in LocalStore.fileRefs(op) { store.enqueueUploadIfNeeded(id: f) }
+                    continue
                 }
                 if !ok && code != "exists" { markFailed(op, code: code, store) }
-                try? store.db.run("DELETE FROM outbox WHERE n=?", row.int("n"))
+                try? store.db.run("DELETE FROM outbox WHERE n=?", n)
+                progressed = true
             }
             pending = store.pendingCount
-            if retryLater { return }
+            if !progressed { return }
+        }
+    }
+
+    // MARK: Dateien (eigene Spur, blockiert nie den Abgleich)
+
+    /// Fortschritt je Datei (0…1), solange sie hochlädt
+    var uploadProgress: [String: Double] = [:]
+    @ObservationIgnored private var uploadTask: Task<Void, Never>?
+    @ObservationIgnored private var uploadPause: Task<Void, Never>?
+    @ObservationIgnored private var downloadTask: Task<Void, Never>?
+
+    private func startUploads() {
+        uploadPause?.cancel()   // wartet gerade nach einem Fehler: sofort weiter
+        guard uploadTask == nil, let api, let store, store.nextUpload(skipping: []) != nil else { return }
+        uploadTask = Task { [weak self] in
+            #if os(iOS)
+            // beim Verlassen der App noch kurz weiterladen; danach geht es beim nächsten Öffnen an derselben Stelle weiter
+            var bg = UIBackgroundTaskIdentifier.invalid
+            bg = UIApplication.shared.beginBackgroundTask(withName: "upload") { UIApplication.shared.endBackgroundTask(bg); bg = .invalid }
+            defer { if bg != .invalid { UIApplication.shared.endBackgroundTask(bg) } }
+            #endif
+            await self?.uploadLoop(api, store)
+            self?.uploadTask = nil
+        }
+    }
+
+    private func uploadLoop(_ api: APIClient, _ store: LocalStore) async {
+        var failures = 0
+        var skip: Set<String> = []
+        while !Task.isCancelled, let up = store.nextUpload(skipping: skip) {
+            guard var url = store.fileURL(up.id) else {
+                // Datei gibt es hier nicht mehr (Eintrag gelöscht o. Ä.)
+                store.finishUpload(id: up.id, uploaded: false)
+                continue
+            }
+            // Ordner lassen sich nicht hochladen: als ZIP verpacken (auch solche, die schon in der Warteschlange stecken)
+            if url.isDirectoryOnDisk {
+                guard let zipped = await FolderZip.make(url), let u = store.replaceFolder(id: up.id, zip: zipped) else {
+                    failUpload(up.id, code: "folder", store)
+                    continue
+                }
+                url = u
+                changed()
+            }
+            let f = store.db.one("SELECT name, mime FROM files WHERE id=?", up.id)
+            uploadProgress[up.id] = 0
+            do {
+                try await api.uploadFile(id: up.id, file: url, mime: f?.s("mime") ?? "application/octet-stream", filename: f?.s("name") ?? "datei") { [weak self] p in
+                    self?.uploadProgress[up.id] = p
+                }
+                uploadProgress[up.id] = nil
+                store.finishUpload(id: up.id, uploaded: true)
+                failures = 0
+                pending = store.pendingCount
+                syncSoon()   // der wartende Eintrag kann jetzt raus
+            } catch let e as APIError where !e.isTemporary {
+                uploadProgress[up.id] = nil
+                if e.code == "unauthorized" { return }
+                failUpload(up.id, code: e.code, store)
+            } catch {
+                if Task.isCancelled { break }
+                failures += 1
+                // erst die anderen Dateien versuchen, dann nach einer Pause von vorn
+                skip.insert(up.id)
+                if store.nextUpload(skipping: skip) == nil || failures >= 3 {
+                    skip = []
+                    uploadPause = Task { try? await Task.sleep(for: .seconds(min(60, 5 * failures))) }
+                    await uploadPause?.value
+                }
+            }
+        }
+        uploadProgress = [:]
+    }
+
+    /// Datei geht endgültig nicht hoch: Eintrag rot markieren (Antippen = erneut versuchen), der Rest läuft weiter.
+    private func failUpload(_ id: String, code: String, _ store: LocalStore) {
+        store.finishUpload(id: id, uploaded: false)
+        for (n, op) in store.queuedOps() where LocalStore.fileRefs(op).contains(id) {
+            markFailed(op, code: code, store)
+            try? store.db.run("DELETE FROM outbox WHERE n=?", n)
+        }
+        changed()
+    }
+
+    private func startDownloads() {
+        guard downloadTask == nil, let api, let store else { return }
+        downloadTask = Task { [weak self] in
+            await self?.downloadMissing(api, store)
+            self?.downloadTask = nil
         }
     }
 
@@ -730,7 +833,7 @@ final class AppModel {
                 case .video:
                     await sendVideo(room: drop.room, url: f, caption: cap)
                 case .file:
-                    sendFile(room: drop.room, url: f)
+                    await addFile(room: drop.room, url: f)
                 }
             }
             if drop.items.isEmpty && !text.isEmpty { sendText(room: drop.room, text, replyTo: nil) }
@@ -745,16 +848,35 @@ final class AppModel {
     }
 
     func sendFile(room: String, url: URL, replyTo: String? = nil) {
+        Task { await addFile(room: room, url: url, replyTo: replyTo) }
+    }
+
+    /// Datei oder Ordner ablegen. Kopieren/Verpacken läuft im Hintergrund, große Dateien halten die Oberfläche nicht an.
+    func addFile(room: String, url: URL, replyTo: String? = nil) async {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let name = url.lastPathComponent
+        if url.isDirectoryOnDisk {
+            guard let zip = await FolderZip.make(url) else { return }
+            await storeFile(room: room, from: zip, name: url.lastPathComponent + ".zip", mime: "application/zip", replyTo: replyTo)
+            return
+        }
         let mime = Media.mime(for: url)
         let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
-        if mime.hasPrefix("image/"), let d = try? Data(contentsOf: url), size < 40_000_000 {
+        if mime.hasPrefix("image/"), size < 40_000_000, let d = await Task.detached(operation: { try? Data(contentsOf: url) }).value {
             sendImage(room: room, data: d, replyTo: replyTo)
             return
         }
-        guard let att = saveFile(url, name: name, mime: mime, move: false) else { return }
+        let copy = await Task.detached { () -> URL? in
+            let t = FileManager.default.temporaryDirectory.appendingPathComponent("ablage-\(UUID().uuidString)")
+            return (try? FileManager.default.copyItem(at: url, to: t)) != nil ? t : nil
+        }.value
+        guard let copy else { return }
+        await storeFile(room: room, from: copy, name: url.lastPathComponent, mime: mime, replyTo: replyTo)
+    }
+
+    private func storeFile(room: String, from tmp: URL, name: String, mime: String, replyTo: String?) async {
+        let size = (try? FileManager.default.attributesOfItem(atPath: tmp.path)[.size] as? Int) ?? 0
+        guard let att = saveFile(tmp, name: name, mime: mime, move: true) else { return }
         var pl = Payload()
         pl.filename = name; pl.mime = mime; pl.size = size
         addMessage(room: room, kind: .file, payload: pl, replyTo: replyTo, attachment: att)
@@ -876,6 +998,7 @@ final class AppModel {
         if let r = m.replyTo { msg["reply_to"] = r }
         if let a = m.attachment { msg["attachment"] = a }
         if let t = m.thumb { msg["thumb"] = t }
+        for f in [m.attachment, m.thumb].compactMap({ $0 }) { store.enqueueUploadIfNeeded(id: f) }
         op("msg.create", ["msg": msg])
         changed()
     }

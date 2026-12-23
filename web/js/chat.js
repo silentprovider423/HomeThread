@@ -287,7 +287,13 @@ export class ChatView {
     if (m.edited_at) el.append(h('span', { class: 'edited' }, 'bearbeitet'));
     el.append(fmtTime(m.created_at));
     if (failed) el.append(h('button', { title: 'Nicht übernommen: ' + failed + ' – erneut versuchen', style: { color: 'var(--danger)' }, onclick: (e) => { e.stopPropagation(); st.retry(m.id); } }, icon('warn')));
-    else if (mine) el.append(m.pending || !m.seq ? icon('clock') : icon('check'));
+    else if (mine) {
+      if (m.pending && m.attachment) {
+        const p = st.progress.get(m.attachment);
+        el.append(h('span', { dataset: { upload: m.attachment } }, p == null ? '' : Math.round(p * 100) + ' %'));
+      }
+      el.append(m.pending || !m.seq ? icon('clock') : icon('check'));
+    }
     return el;
   }
 
@@ -706,6 +712,8 @@ export class ChatView {
     if (other.length) {
       (async () => {
         for (const f of other) {
+          // Ordner lassen sich im Browser nicht lesen
+          try { await f.slice(0, 1).arrayBuffer(); } catch { toast(`„${f.name}“ ist ein Ordner oder nicht lesbar – bitte vorher als ZIP verpacken.`, 5000); continue; }
           const att = await this.st.addFile(f, f.type || 'application/octet-stream', f.name);
           await this.st.addMessage(this.roomId, 'file', { attachment: att, replyTo: reply,
             payload: { filename: f.name, size: f.size, mime: f.type || 'application/octet-stream' } });

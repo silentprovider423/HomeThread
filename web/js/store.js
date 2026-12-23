@@ -4,7 +4,7 @@
 
 import { Api, ApiError } from './api.js';
 import { LocalDB, KINDS } from './db.js';
-import { uuid, nowSec, sha256Hex } from './util.js';
+import { uuid, nowSec } from './util.js';
 
 const keyOf = {
   rooms: (d) => d.id,
@@ -29,6 +29,7 @@ export class Store extends EventTarget {
     for (const k of KINDS) this[k] = new Map();
     this.kv = new Map();
     this.files = new Map();          // noch nicht hochgeladene Dateien (id → {blob, mime, name})
+    this.progress = new Map();       // Datei-ID → 0…1, solange sie hochlädt
     this.failed = new Map();         // message id → Fehlercode
     this.users = [];
     this.devices = [];
@@ -365,7 +366,21 @@ export class Store extends EventTarget {
     await this.op('member.remove', { room_id: roomId, user_id: uid }, m ? [['members', { ...m, removed: 1 }]] : [], [roomId]);
   }
 
-  async retry(mid) { this.failed.delete(mid); this.changed([]); this.syncSoon(); }
+  async retry(mid) {
+    const m = this.messages.get(mid);
+    this.failed.delete(mid);
+    if (m) {
+      for (const id of [m.attachment, m.thumb]) if (id && this.files.has(id)) await this.db.outboxAdd({ kind: 'blob', id });
+      const msg = { id: m.id, room_id: m.room_id, kind: m.kind, body: m.body, payload: m.payload, created_at: m.created_at,
+        items: this.itemsOf(mid).map((i) => ({ id: i.id, text: i.text, position: i.position })) };
+      if (m.reply_to) msg.reply_to = m.reply_to;
+      if (m.attachment) msg.attachment = m.attachment;
+      if (m.thumb) msg.thumb = m.thumb;
+      await this.db.outboxAdd({ kind: 'op', op: { op_id: uuid(), type: 'msg.create', msg } });
+      this.changed([m.room_id]);
+    }
+    this.syncSoon();
+  }
 
   // ---------------------------------------------------------------- Abgleich
   start() {
@@ -401,8 +416,12 @@ export class Store extends EventTarget {
     if (this.stopped) return;
     this.setState('syncing');
     try {
-      await this.push();
+      // Abholen läuft immer, auch wenn das Senden gerade scheitert
+      let pushError = null;
+      try { await this.push(); } catch (e) { if (e instanceof ApiError && e.code === 'unauthorized') throw e; pushError = e; }
       await this.pull();
+      this.startUploads();
+      if (pushError) throw pushError;
       this.lastSync = Date.now();
       this.setState('idle');
     } catch (e) {
@@ -413,44 +432,87 @@ export class Store extends EventTarget {
     }
   }
 
+  // Wartende Operationen senden. Dateien laufen in einer eigenen Spur; nur was eine noch nicht hochgeladene Datei
+  // braucht – oder auf so einem Eintrag aufbaut – wartet, alles andere geht sofort raus.
   async push() {
     for (;;) {
-      const rows = await this.db.outboxList(60);
-      if (!rows.length) { this.pending = 0; return; }
-      const first = rows[0];
-      if (first.kind === 'blob') {
-        const f = this.files.get(first.id);
-        if (f) {
-          const sha = await sha256Hex(f.blob);
-          await this.api.putBlob(first.id, f.blob, f.mime, f.name, sha);
-          // im Zwischenspeicher ablegen, dann lokale Kopie freigeben
-          await putCachedBlob(first.id, f.blob);
-          this.files.delete(first.id);
-          await this.db.write([['files', first.id, undefined], ['outbox', first.n, undefined]]);
-        } else {
-          await this.db.del('outbox', first.n);
-        }
-        this.pending = Math.max(0, this.pending - 1);
-        continue;
-      }
-      const batch = [];
-      for (const r of rows) { if (r.kind === 'op') batch.push(r); else break; }
+      const rows = await this.db.outboxList(100000);
+      this.pending = rows.length;
+      const batch = sendable(rows).slice(0, 60);
+      if (!batch.length) return;
       const res = await this.api.ops(batch.map((r) => r.op));
       const byId = new Map((res.results || []).map((x) => [x.op_id, x]));
       const writes = [];
-      let retryLater = false;
       const touched = new Set();
       for (const r of batch) {
-        const x = byId.get(r.op.op_id) || {};
-        if (!x.ok && x.error === 'blob_missing') { retryLater = true; break; }
+        const x = byId.get(r.op.op_id);
+        if (!x) continue;
+        if (!x.ok && x.error === 'blob_missing') {
+          const here = fileRefs(r.op).filter((id) => this.files.has(id));
+          if (here.length) { for (const id of here) await this.db.outboxAdd({ kind: 'blob', id }); continue; }
+        }
         if (!x.ok && x.error !== 'exists') this.markFailed(r.op, x.error || 'unknown', touched);
         writes.push(['outbox', r.n, undefined]);
       }
       await this.db.write(writes);
-      this.pending = Math.max(0, this.pending - writes.length);
       if (touched.size) this.changed([...touched]);
-      if (retryLater) return;
+      if (!writes.length) return;
     }
+  }
+
+  // ---- Dateien: eigene Spur, blockiert nie den Abgleich
+  startUploads() {
+    this.wakeUpload?.();
+    if (this.uploading) return;
+    this.uploading = this.uploadLoop().finally(() => { this.uploading = null; });
+  }
+
+  async uploadLoop() {
+    let failures = 0;
+    const skip = new Set();
+    while (!this.stopped) {
+      const rows = (await this.db.outboxList(100000)).filter((r) => r.kind === 'blob' && !skip.has(r.id));
+      if (!rows.length) return;
+      // kleine zuerst, damit Fotos nicht hinter einem großen Archiv warten
+      rows.sort((x, y) => (this.files.get(x.id)?.blob.size || 0) - (this.files.get(y.id)?.blob.size || 0));
+      const { id, n } = rows[0];
+      const f = this.files.get(id);
+      if (!f) { await this.db.del('outbox', n); continue; }
+      try {
+        this.setProgress(id, 0);
+        await this.api.uploadFile(id, f.blob, f.mime, f.name, (p) => this.setProgress(id, p));
+        await putCachedBlob(id, f.blob);
+        this.files.delete(id);
+        await this.db.write([['files', id, undefined], ['outbox', n, undefined]]);
+        this.setProgress(id, null);
+        failures = 0;
+        this.syncSoon();      // der wartende Eintrag kann jetzt raus
+      } catch (e) {
+        this.setProgress(id, null);
+        if (this.stopped || (e instanceof ApiError && e.code === 'unauthorized')) return;
+        if (e instanceof ApiError && e.temporary) {
+          failures++; skip.add(id);
+          if (skip.size >= rows.length || failures >= 3) {
+            skip.clear();
+            await new Promise((r) => { this.wakeUpload = r; setTimeout(r, Math.min(60000, 5000 * failures)); });
+            this.wakeUpload = null;
+          }
+          continue;
+        }
+        // endgültig nicht möglich (z. B. zu groß, Datei nicht lesbar): Eintrag markieren, der Rest läuft weiter
+        const touched = new Set(), writes = [['outbox', n, undefined]];
+        for (const r of await this.db.outboxList(100000)) {
+          if (r.kind === 'op' && fileRefs(r.op).includes(id)) { this.markFailed(r.op, e.code || 'unlesbar', touched); writes.push(['outbox', r.n, undefined]); }
+        }
+        await this.db.write(writes);
+        this.changed([...touched]);
+      }
+    }
+  }
+
+  setProgress(id, p) {
+    if (p == null) this.progress.delete(id); else this.progress.set(id, p);
+    for (const el of document.querySelectorAll(`[data-upload="${id}"]`)) el.textContent = p == null ? '' : Math.round(p * 100) + ' %';
   }
 
   markFailed(op, code, touched) {
@@ -528,13 +590,18 @@ export class Store extends EventTarget {
     let failures = 0;
     while (!this.stopped) {
       this.watchAbort = new AbortController();
-      const started = Date.now();
+      const started = Date.now(), since = this.cursor;
       try {
-        const page = await this.api.sync(this.cursor, { limit: 1, wait: 25, signal: this.watchAbort.signal });
-        failures = 0;
+        const page = await this.api.sync(since, { limit: 1, wait: 25, signal: this.watchAbort.signal });
         if (!page.wait) return;                       // älterer Server: nur der 15-s-Takt
-        if (page.changes.length || page.more) await this.syncSoon();
-        else if (Date.now() - started < 1000) await sleep(5000);
+        if (page.changes.length || page.more) {
+          await this.syncSoon();
+          // Abgleich kam nicht voran: nicht sofort wieder fragen, sonst dreht es sich im Kreis
+          if (this.cursor === since) { failures++; await sleep(Math.min(30000, 3000 * failures)); } else failures = 0;
+        } else {
+          failures = 0;
+          if (Date.now() - started < 1000) await sleep(5000);
+        }
       } catch (e) {
         if (this.stopped || e.name === 'AbortError') return;
         if (e instanceof ApiError && e.code === 'unauthorized') return;
@@ -580,6 +647,23 @@ export class Store extends EventTarget {
   async blobData(id) {
     return this.files.get(id)?.blob || await getCachedBlob(id) || await this.api.getBlob(id);
   }
+}
+
+// Dateien, die eine Operation beim Server voraussetzt
+function fileRefs(op) { return [op.msg?.attachment, op.msg?.thumb, op.room?.avatar, op.avatar].filter(Boolean); }
+
+// Operationen, die jetzt gesendet werden können (in Reihenfolge); übersprungen wird nur, was auf eine Datei wartet
+export function sendable(rows) {
+  const waiting = new Set(rows.filter((r) => r.kind === 'blob').map((r) => r.id));
+  const blocked = new Set(), out = [];
+  for (const r of rows) {
+    if (r.kind !== 'op') continue;
+    const o = r.op;
+    if (fileRefs(o).some((x) => waiting.has(x)) || [o.id, o.message_id, o.room_id, o.msg?.room_id].some((x) => x && blocked.has(x))) {
+      for (const id of [o.msg?.id, o.room?.id]) if (id) blocked.add(id);
+    } else out.push(r);
+  }
+  return out;
 }
 
 const blobURLs = new Map();

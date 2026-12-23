@@ -320,6 +320,82 @@ nonisolated final class LocalStore {
         try? db.run("INSERT INTO outbox(op_id, kind, body) VALUES(?,?,?)", id, "blob", id)
     }
 
+    /// Upload einreihen, falls die Datei hier liegt und noch nicht wartet
+    func enqueueUploadIfNeeded(id: String) {
+        guard fileURL(id) != nil, db.one("SELECT 1 AS x FROM outbox WHERE kind='blob' AND body=?", id) == nil,
+              db.one("SELECT uploaded FROM files WHERE id=?", id) != nil else { return }
+        enqueueUpload(id: id)
+    }
+
+    /// Nächste Datei zum Hochladen: kleine zuerst, damit Fotos nicht hinter einem großen Archiv warten
+    func nextUpload(skipping: Set<String>) -> (id: String, size: Int)? {
+        db.query("SELECT o.body AS id, COALESCE(f.size, 0) AS size FROM outbox o LEFT JOIN files f ON f.id=o.body WHERE o.kind='blob' ORDER BY size, o.n")
+            .map { ($0.s("id"), $0.int("size")) }.first { !skipping.contains($0.0) }
+    }
+
+    func finishUpload(id: String, uploaded: Bool) {
+        if uploaded { try? db.run("UPDATE files SET uploaded=1 WHERE id=?", id) }
+        try? db.run("DELETE FROM outbox WHERE kind='blob' AND body=?", id)
+    }
+
+    func queuedOps() -> [(n: Int, op: [String: Any])] {
+        db.query("SELECT n, body FROM outbox WHERE kind='op' ORDER BY n").compactMap { r in
+            guard let o = (try? JSONSerialization.jsonObject(with: Data(r.s("body").utf8))) as? [String: Any] else { return nil }
+            return (r.int("n"), o)
+        }
+    }
+
+    /// Dateien, die eine Operation beim Server voraussetzt
+    static func fileRefs(_ op: [String: Any]) -> [String] {
+        let m = op["msg"] as? [String: Any] ?? [:], r = op["room"] as? [String: Any] ?? [:]
+        return [m["attachment"], m["thumb"], r["avatar"], op["avatar"]].compactMap { $0 as? String }
+    }
+
+    /// Operationen, die jetzt gesendet werden können, in Reihenfolge. Übersprungen wird, was auf eine Datei wartet,
+    /// und alles, was sich auf einen so wartenden Eintrag oder Raum bezieht.
+    func sendableOps(limit: Int) -> [(n: Int, op: [String: Any])] {
+        let waiting = Set(db.query("SELECT body FROM outbox WHERE kind='blob'").map { $0.s("body") })
+        var blocked: Set<String> = []
+        var out: [(n: Int, op: [String: Any])] = []
+        for (n, op) in queuedOps() {
+            let m = op["msg"] as? [String: Any] ?? [:], r = op["room"] as? [String: Any] ?? [:]
+            let refs = [op["id"], op["message_id"], op["room_id"], m["room_id"]].compactMap { $0 as? String }
+            if Self.fileRefs(op).contains(where: waiting.contains) || refs.contains(where: blocked.contains) {
+                for id in [m["id"], r["id"]].compactMap({ $0 as? String }) { blocked.insert(id) }
+                continue
+            }
+            out.append((n, op))
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    /// Ordner in der Ablage durch sein ZIP ersetzen – Datei, Eintrag und wartende Operation bekommen Name/Größe/Art des ZIP.
+    func replaceFolder(id: String, zip: URL) -> URL? {
+        guard let old = fileURL(id) else { return nil }
+        let name = old.lastPathComponent + ".zip"
+        guard let dest = try? importFile(zip, id: id, name: name, mime: "application/zip", move: true) else { return nil }
+        if dest != old { try? FileManager.default.removeItem(at: old) }
+        let size = db.one("SELECT size FROM files WHERE id=?", id)?.int("size") ?? 0
+        func fix(_ p: [String: Any]) -> [String: Any] {
+            var p = p
+            p["filename"] = name; p["mime"] = "application/zip"; p["size"] = size
+            return p
+        }
+        func json(_ o: Any) -> String { (try? JSONSerialization.data(withJSONObject: o)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}" }
+        for r in db.query("SELECT id, payload FROM messages WHERE attachment=?", id) {
+            let p = (try? JSONSerialization.jsonObject(with: Data(r.s("payload").utf8))) as? [String: Any] ?? [:]
+            try? db.run("UPDATE messages SET payload=? WHERE id=?", json(fix(p)), r.s("id"))
+        }
+        for (n, op) in queuedOps() where Self.fileRefs(op).contains(id) {
+            var op = op, m = op["msg"] as? [String: Any] ?? [:]
+            m["payload"] = fix(m["payload"] as? [String: Any] ?? [:])
+            op["msg"] = m
+            try? db.run("UPDATE outbox SET body=? WHERE n=?", json(op), n)
+        }
+        return dest
+    }
+
     var pendingCount: Int { db.one("SELECT COUNT(*) AS n FROM outbox")?.int("n") ?? 0 }
 
     /// Eintrag, der noch nicht beim Server ist, aus der Warteschlange nehmen (Anlegen + Hochladen seiner Dateien).

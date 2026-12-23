@@ -272,6 +272,47 @@ class ServerTests(unittest.TestCase):
         self.ops(h, {"type": "msg.delete", "id": mid})
         self.assertEqual(self.c.get(f"/api/blobs/{bid}", headers=h).status_code, 404)
 
+    def test_07c_wait_loop_is_slowed(self):
+        """Ein Gerät, das nie abholt und immer ab demselben Stand wartet, darf den Server nicht im Sekundentakt fragen."""
+        h, _ = self.login()
+        h2, _ = self.login()
+        cur = self.c.get("/api/sync?since=0&limit=1000", headers=h2).json()["next"]
+        self.ops(h, {"type": "room.create", "room": {"id": ident(), "kind": "chat", "title": "Bremse"}})
+        t0 = time.monotonic()
+        self.assertTrue(self.c.get(f"/api/sync?since={cur}&wait=2", headers=h2).json()["changes"])
+        self.assertLess(time.monotonic() - t0, 0.5)      # erstes Mal: sofort
+        t0 = time.monotonic()
+        self.assertTrue(self.c.get(f"/api/sync?since={cur}&wait=2", headers=h2).json()["changes"])
+        self.assertGreaterEqual(time.monotonic() - t0, 1.9)  # Wiederholung ohne Fortschritt: gebremst
+
+    def test_11b_upload_in_parts(self):
+        import hashlib
+        h, _ = self.login()
+        hb, _ = self.login("bob")
+        bid, data = ident(), os.urandom(300_000)
+        u = f"/api/blobs/{bid}/part"
+        self.assertEqual(self.c.get(u, headers=h).json()["received"], 0)
+        put = lambda a, b, hd=h: self.c.put(f"{u}?offset={a}&total={len(data)}", content=data[a:b],
+                                            headers={**hd, "content-type": "application/zip", "x-filename": "gro%C3%9F.zip"})
+        self.assertEqual(put(0, 100_000).json(), {"received": 100_000, "done": False})
+        # nach einem Abbruch: Stand erfragen und dort weitermachen; falscher Stand wird abgelehnt und genannt
+        self.assertEqual(self.c.get(u, headers=h).json()["received"], 100_000)
+        r = put(0, 100_000)
+        self.assertEqual((r.status_code, r.json()["error"], r.json()["received"]), (409, "offset", 100_000))
+        # fremde Person kommt nicht an den Upload
+        self.assertEqual(put(100_000, 200_000, hb).status_code, 409)
+        self.assertEqual(self.c.get(f"/api/blobs/{bid}", headers=h).status_code, 404)  # noch nicht fertig
+        put(100_000, 200_000)
+        r = put(200_000, 300_000).json()
+        self.assertTrue(r["done"])
+        self.assertEqual(r["sha256"], hashlib.sha256(data).hexdigest())
+        g = self.c.get(f"/api/blobs/{bid}", headers=h)
+        self.assertEqual((g.content == data, g.headers["content-type"]), (True, "application/zip"))
+        self.assertTrue(put(0, 100_000).json()["done"])   # Wiederholung nach dem Ende ist ungefährlich
+        self.assertEqual(self.c.put(f"/api/blobs/{ident()}/part?offset=0&total={main.MAX_FILE + 1}", content=b"x",
+                                    headers=h).status_code, 413)
+        self.assertEqual(main.db.q("SELECT * FROM uploads"), [])
+
     def test_12_devices_revoke(self):
         h1, i1 = self.login()
         h2, i2 = self.login()

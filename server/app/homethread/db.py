@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS messages(
 CREATE INDEX IF NOT EXISTS messages_room ON messages(room_id);
 CREATE TABLE IF NOT EXISTS blobs(
   id TEXT PRIMARY KEY, owner_id TEXT, mime TEXT, size INTEGER, sha256 TEXT, filename TEXT, created REAL);
+-- angefangene stückweise Uploads (die Datei liegt daneben als <id>.up)
+CREATE TABLE IF NOT EXISTS uploads(
+  id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, total INTEGER NOT NULL, mime TEXT, filename TEXT, updated REAL);
 CREATE TABLE IF NOT EXISTS reactions(
   message_id TEXT, user_id TEXT, emoji TEXT, active INTEGER, room_id TEXT, seq INTEGER,
   PRIMARY KEY(message_id, user_id, emoji));
