@@ -181,7 +181,8 @@ final class FlowTests: XCTestCase {
         let confirm = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@", "Löschen", "select.delete")).firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
         confirm.tap()
-        XCTAssertTrue(input.waitForExistence(timeout: 5), "nach dem Löschen ist die Eingabeleiste wieder da")
+        // nicht über `input`: das legt sich sofort auf TextView oder TextField fest, während der Dialog noch ausblendet
+        XCTAssertTrue(app.textViews["input.text"].waitForExistence(timeout: 5), "nach dem Löschen ist die Eingabeleiste wieder da")
         XCTAssertFalse(one.exists)
         XCTAssertFalse(two.exists)
         XCTAssertTrue(edited.exists)
