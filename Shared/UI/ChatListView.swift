@@ -177,7 +177,7 @@ struct ChatRow: View {
                 HStack(alignment: .top, spacing: 6) {
                     Group {
                         if let d = summary.draft, !d.isEmpty {
-                            Text("Entwurf: ").foregroundStyle(.red) + Text(d)
+                            Text("Entwurf: ").foregroundStyle(.red) + Text(d.prefix(300))
                         } else if let last = summary.last {
                             PreviewText(message: last, prefix: model.previewPrefix(summary))
                         } else {

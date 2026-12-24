@@ -151,7 +151,7 @@ struct ChatView: View {
         }
         #endif
         .onAppear {
-            if text.isEmpty, let d = model.store?.get("draft:\(roomId)") { text = d }
+            if text.isEmpty, let d = model.draft(roomId) { text = d }
             timeline.start(model)
             model.markSeen(roomId)
             if model.debugShowInfo { model.debugShowInfo = false; openInfo() }
@@ -159,7 +159,7 @@ struct ChatView: View {
                 Task { try? await Task.sleep(for: .milliseconds(350)); scrollTarget = j }
             }
         }
-        .onDisappear { model.markSeen(roomId) }
+        .onDisappear { model.markSeen(roomId); model.flushDrafts() }
     }
 
     /// Aktionen der Bubbles (Antworten, Zitat-Sprung, Bearbeiten, Medien, Löschen bestätigen)

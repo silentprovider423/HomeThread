@@ -63,6 +63,59 @@ enum PerfSeed {
         return Media.jpeg(img, quality: 0.9)
     }
 
+    /// THREAD_PERF_SEED=lang: 40 Chats mit überwiegend sehr langen Texten (1.500–9.600 Zeichen, viele Zeilen, Links, Hervorhebungen) –
+    /// so sieht ein Archiv aus eingefügten Notizen, Protokollen und Ausgaben aus. Der größte hat 455 Einträge.
+    static let longTitle = "Lang 455"
+    static func runLong(_ model: AppModel) {
+        guard let store = model.store, store.db.one("SELECT 1 FROM rooms WHERE id='perf-long-00'") == nil else { return }
+        let me = model.me
+        var r = RNG(s: 77)
+        let start = Date().addingTimeInterval(-60 * 86400).timeIntervalSince1970
+        func text(_ n: Int) -> String {
+            var out = ""
+            while out.count < n {
+                switch r.int(0..<12) {
+                case 0: out += "\n"
+                case 1: out += "**" + sentence(&r, r.int(2..<6)) + "**\n"
+                case 2: out += "https://example.com/" + sentence(&r, 2).replacingOccurrences(of: " ", with: "-") + "?id=\(r.int(1000..<99999))\n"
+                case 3...5: out += "- " + sentence(&r, r.int(3..<12)) + "\n"
+                default: out += sentence(&r, r.int(8..<60)) + ". "
+                }
+            }
+            return String(out.prefix(n)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        try? store.db.transaction {
+            for k in 0..<40 {
+                let rid = String(format: "perf-long-%02d", k), n = k == 0 ? 455 : 160
+                try store.db.run("INSERT INTO rooms(id, kind, title, about, created_by, created_at, updated_at, pending) VALUES(?,?,?,?,?,?,?,0)",
+                                 rid, "chat", k == 0 ? longTitle : String(format: "Lang %02d", k), "", me, start, start)
+                try store.db.run("INSERT OR REPLACE INTO members(room_id, user_id, role, display_name, username, color) VALUES(?,?,?,?,?,?)",
+                                 rid, me, "owner", "Ich", "ich", 0)
+                for i in 0..<n {
+                    let len = r.chance(0.35) ? r.int(20..<1200) : (r.chance(0.7) ? r.int(1500..<5500) : r.int(5500..<9600))
+                    let body = "Nr \(i): " + text(len)
+                    try store.db.run("""
+                        INSERT INTO messages(id, room_id, author_id, device_id, kind, body, payload, created_at, deleted, seq, pending)
+                        VALUES(?,?,?,?,?,?,?,?,0,?,0)
+                        """, "\(rid)-m\(i)", rid, me, model.myDevice, "text", body, "{}", start + Double(i * 9000 + k), i + 1)
+                    if store.ftsAvailable { try store.db.run("INSERT INTO fts(id, room_id, body) VALUES(?,?,?)", "\(rid)-m\(i)", rid, body) }
+                }
+                store.set("read:\(rid)", "9999")
+            }
+            for k in 0..<490 {
+                let rid = String(format: "perf-klein-%03d", k), t = start + Double(k * 100)
+                try store.db.run("INSERT INTO rooms(id, kind, title, about, created_by, created_at, updated_at, pending) VALUES(?,?,?,?,?,?,?,0)",
+                                 rid, "chat", String(format: "Klein %03d", k), "", me, t, t)
+                try store.db.run("""
+                    INSERT INTO messages(id, room_id, author_id, device_id, kind, body, payload, created_at, deleted, seq, pending)
+                    VALUES(?,?,?,?,?,?,?,?,0,1,0)
+                    """, "\(rid)-m", rid, me, model.myDevice, "text", text(r.int(20..<6000)), "{}", t)
+                store.set("read:\(rid)", "9999")
+            }
+        }
+        model.revision += 1
+    }
+
     static func run(_ model: AppModel) {
         guard let store = model.store else { return }
         if store.db.one("SELECT 1 FROM rooms WHERE id=?", roomID) != nil { return }

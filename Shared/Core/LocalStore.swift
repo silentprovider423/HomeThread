@@ -134,7 +134,10 @@ nonisolated final class LocalStore {
                 seq: r.int("seq"), pending: r.bool("pending"), failed: r.str("failed"))
     }
 
-    func summaries(myDevice: String, archived: Bool) -> [RoomSummary] {
+    func summaries(myDevice: String, archived: Bool) -> [RoomSummary] { Self.summaries(db, myDevice: myDevice, archived: archived) }
+
+    /// auch aus dem Hintergrund mit eigener Verbindung nutzbar
+    nonisolated static func summaries(_ db: SQLiteDB, myDevice: String, archived: Bool) -> [RoomSummary] {
         // Zwei Abfragen für alle Räume statt zwei je Raum (518 Räume = 1.036 Abfragen bei jedem Neuaufbau)
         let rows = db.query("""
             SELECT r.*, COALESCE(s.pinned,0) AS rs_pinned, COALESCE(s.archived,0) AS rs_archived, COALESCE(s.muted,0) AS rs_muted,
@@ -152,19 +155,25 @@ nonisolated final class LocalStore {
         let rowids = rows.map { $0.int("last_rowid") }.filter { $0 > 0 }
         for chunk in stride(from: 0, to: rowids.count, by: 500) {
             let part = Array(rowids[chunk..<min(chunk + 500, rowids.count)])
-            let q = "SELECT rowid AS _rid, * FROM messages WHERE rowid IN (" + part.map { _ in "?" }.joined(separator: ",") + ")"
+            // für die Vorschau genügt der Textanfang; Zusatzdaten braucht nur, was kein Text ist
+            let q = """
+                SELECT rowid AS _rid, id, room_id, author_id, device_id, kind, substr(body,1,400) AS body,
+                  CASE WHEN kind='text' THEN NULL ELSE payload END AS payload, reply_to, attachment, thumb, created_at, edited_at,
+                  pinned, deleted, seq, pending, failed FROM messages WHERE rowid IN (
+                """ + part.map { _ in "?" }.joined(separator: ",") + ")"
             for r in db.queryArgs(q, part) { last[r.int("_rid")] = Self.message(r) }
         }
-        return rows.map { r in
+        let list = rows.map { r -> RoomSummary in
             let room = Self.room(r)
             let unread = r.int("unread")
             return RoomSummary(room: room, last: last[r.int("last_rowid")], unread: kv["unreadmark:\(room.id)"] == "1" ? max(unread, 1) : unread,
-                               draft: kv["draft:\(room.id)"])
+                               draft: kv["draft:\(room.id)"].map { String($0.prefix(400)) })
         }
-        .sorted { a, b in
-            if a.room.pinned != b.room.pinned { return a.room.pinned }
-            return a.sortDate > b.sortDate
-        }
+        // nur Schlüssel sortieren, nicht die großen Einträge selbst
+        let keys = list.map { ($0.room.pinned, $0.sortDate) }
+        return list.indices.sorted { a, b in
+            keys[a].0 != keys[b].0 ? keys[a].0 : keys[a].1 != keys[b].1 ? keys[a].1 > keys[b].1 : a < b
+        }.map { list[$0] }
     }
 
     func archivedCount() -> Int {

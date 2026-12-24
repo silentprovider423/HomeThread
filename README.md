@@ -45,7 +45,8 @@ Everything is stored on the device first (offline-first) and synced with a small
 - **Location** (current location or a pin on the map, with a name; static map preview, opens in Maps)
 - **Polls** (single or multiple choice, live results or hidden until closed, end poll, winner marked)
 - **Checklists** (tick off, add items inline, hide done items)
-- **Mac: select text across several entries** – click and drag over as many bubbles as you like (the list scrolls along at the top and bottom edge), double-click selects a word, triple-click a whole entry, ⌘C copies, Esc clears
+- **Mac: select text across several entries** – click and drag over as many bubbles as you like (the list scrolls along at the top and bottom edge), double-click selects a word, triple-click a whole entry, ⌘C or right-click › *Copy Selection* copies, Esc clears
+- **Mac: freeze log** – if the window ever stops responding for more than half a second, the app notes when and for how long in `~/Library/Logs/HomeThread/` (from 2 s with a stack sample; no entries or titles, nothing leaves the Mac)
 - **Entry menu**: long-press an entry on iPhone (reaction bar on top, actions below); on the Mac hover an entry and click the arrow next to it, or right-click
 - **Reply/quote** (menu or swipe right on iPhone), tap the quote to jump to the original
 - **Reactions** (👍 👎 ❤️ 😂 😢 🙏 + more, or **all emoji with search** – English names and common German words, recently used on top), **star** entries, **pin** entries to the top bar of a room

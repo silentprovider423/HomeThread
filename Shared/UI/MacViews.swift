@@ -227,7 +227,7 @@ struct MacChatList: View {
     @State private var confirmDelete: RoomSummary?
 
     var body: some View {
-        let rows = model.summaries(archived: archived)
+        let rows = model.listSummaries(archived: archived)
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(rows) { s in
@@ -285,7 +285,7 @@ struct MacChatRow: View {
                 HStack(spacing: 6) {
                     Group {
                         if let d = summary.draft, !d.isEmpty {
-                            Text("Entwurf: ").foregroundStyle(.red) + Text(d)
+                            Text("Entwurf: ").foregroundStyle(.red) + Text(d.prefix(300))
                         } else if let last = summary.last {
                             PreviewText(message: last, prefix: model.previewPrefix(summary))
                         } else {

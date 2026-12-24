@@ -465,6 +465,8 @@ import AppKit
 /// Scroll-Anker) geriet bei verschieden hohen Blasen in eine endlose Layout-Schleife (100 % CPU, „reagiert nicht“).
 /// Hier bestimmt nur diese Klasse die Zeilenhöhen: einmal gemessen, je Breite gemerkt; Rückmeldungen einer Blase
 /// (z. B. Vorschaubild geladen) werden gesammelt, höchstens einmal je Durchlauf übernommen und je Zeile begrenzt.
+/// Ältere Einträge kommen erst in die Tabelle, wenn ihre Höhe feststeht (`staged`) – so verschiebt sich beim Scrollen
+/// nichts nachträglich, und niemand wird zurückgezogen.
 struct ChatHistory: NSViewRepresentable {
     let model: AppModel
     let timeline: ChatTimeline
@@ -507,7 +509,9 @@ struct ChatHistory: NSViewRepresentable {
         private let textSelection = MacTextSelection()
         private weak var scrollView: HistoryScrollView?
         private let table = HistoryTableView()
+        /// Zeilen in der Tabelle = das Ende des geladenen Verlaufs; davor warten `staged` auf ihre Höhen
         private var rows: [TimelineRow] = []
+        private var staged: [TimelineRow] = []
         private var index: [String: Int] = [:]
         private var highlight: String?
         private var selection: Set<String>?
@@ -521,6 +525,11 @@ struct ChatHistory: NSViewRepresentable {
         private var width: CGFloat = 0
         private var reported: [String: CGFloat] = [:]
         private var reportScheduled = false
+        #if DEBUG
+        /// wie oft eine Zeile nachträglich ihre Höhe ändern musste (Prüfstand)
+        static var debugCorrections = 0
+        static var debugCorrectionLog: [String] = []
+        #endif
         private var reportCount: [String: Int] = [:]
         private var pump: Task<Void, Never>?
         private lazy var sizer = NSHostingController(rootView: AnyView(EmptyView()))
@@ -532,6 +541,7 @@ struct ChatHistory: NSViewRepresentable {
 
         func attach(_ sv: HistoryScrollView) {
             scrollView = sv
+            BubbleText.Palette.shared.set(text: NSColor(Theme.text1Bubble), link: NSColor(Theme.link))
             let col = NSTableColumn(identifier: .init("eintrag"))
             col.resizingMask = .autoresizingMask
             table.addTableColumn(col)
@@ -552,6 +562,7 @@ struct ChatHistory: NSViewRepresentable {
             sv.automaticallyAdjustsContentInsets = false
             sv.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 12, right: 0)
             sv.alphaValue = 0
+            sv.onUserScroll = { [weak self] in self?.following = 0 }
             sv.onResize = { [weak self] stick in self?.resized(stickToBottom: stick) }
             sv.contentView.postsBoundsChangedNotifications = true
             observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
@@ -572,6 +583,7 @@ struct ChatHistory: NSViewRepresentable {
 
         func detach() {
             pump?.cancel()
+            pump = nil
             textSelection.stop()
             if let observer { NotificationCenter.default.removeObserver(observer) }
             observer = nil
@@ -585,6 +597,7 @@ struct ChatHistory: NSViewRepresentable {
             let v = TimelineRowView(row: row, highlighted: highlight == id, selected: selection.map { $0.contains(id) }, actions: actions)
                 .environment(model)
                 .environment(\.macTextSelection, measuring ? nil : textSelection)
+                .environment(\.bubbleMeasuring, measuring)
                 .environment(\.openURL, OpenURLAction { url in model.open(link: url) ? .handled : .systemAction })
                 .fixedSize(horizontal: false, vertical: true)
             if measuring { return AnyView(v) }
@@ -626,31 +639,74 @@ struct ChatHistory: NSViewRepresentable {
             return done
         }
 
-        /// Restliche Zeilen in kleinen Häppchen nachmessen, vom Sichtbaren aus nach oben – die Oberfläche bleibt flüssig.
+        /// Restliche Zeilen in kleinen Häppchen messen: erst die in der Tabelle (nach Breitenwechsel oder Sprung), dann die
+        /// wartenden älteren. Die Tabelle erfährt es jeweils nur einmal am Stück.
         private func startPump() {
-            pump?.cancel()
+            guard pump == nil else { return }
             pump = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(12))
-                    guard let self, !Task.isCancelled, self.pumpOnce() else { return }
+                    try? await Task.sleep(for: .milliseconds(8))
+                    guard let self, !Task.isCancelled else { return }
+                    if !self.pumpOnce() { self.pump = nil; return }
                 }
             }
         }
 
+        /// neu gemessene Zeilen, von denen die Tabelle noch nichts weiß
+        private var fresh: Set<String> = []
+
         private func pumpOnce() -> Bool {
-            guard width > 1 else { return false }
-            let from = max(0, table.rows(in: table.visibleRect).lowerBound)
-            let order = Array((0..<min(from, rows.count)).reversed()) + Array(min(from, rows.count)..<rows.count)
-            var done = IndexSet()
-            let end = CACurrentMediaTime() + 0.006
-            for i in order where heights[rows[i].id] == nil {
-                heights[rows[i].id] = measure(rows[i])
-                done.insert(i)
-                if CACurrentMediaTime() > end { break }
+            guard width > 1, positioned else { return false }
+            let end = CACurrentMediaTime() + 0.005
+            func late() -> Bool { CACurrentMediaTime() > end }
+            // 0. Sichtbares zuerst und sofort übernehmen
+            let seen = measureMissing(visibleRange).union(IndexSet(visibleRange.clamped(to: 0..<rows.count).filter { fresh.contains(rows[$0].id) }))
+            if !seen.isEmpty {
+                for i in seen { fresh.remove(rows[i].id) }
+                keepingPlace { table.noteHeightOfRows(withIndexesChanged: seen) }
+                return true
             }
-            if done.isEmpty { return false }
-            keepingPlace { table.noteHeightOfRows(withIndexesChanged: done) }
+            // 1. Zeilen in der Tabelle ohne genaue Höhe, vom Sichtbaren aus
+            let from = min(visibleRange.lowerBound, rows.count)
+            for part in [Array(from..<rows.count), Array((0..<from).reversed())] {
+                for i in part where heights[rows[i].id] == nil {
+                    if late() { return true }
+                    heights[rows[i].id] = measure(rows[i])
+                    fresh.insert(rows[i].id)
+                }
+            }
+            if !fresh.isEmpty {
+                let set = IndexSet(fresh.compactMap { index[$0] })
+                fresh = []
+                if !set.isEmpty { keepingPlace { table.noteHeightOfRows(withIndexesChanged: set) } }
+                return true
+            }
+            // 2. ältere Zeilen, die jüngsten zuerst; in Blöcken von höchstens 50 davorsetzen
+            guard !staged.isEmpty else { scrolled(); return false }
+            let block = staged.suffix(50)
+            for r in block.reversed() where heights[r.id] == nil {
+                if late() { return true }
+                heights[r.id] = measure(r)
+            }
+            prepend(block.count)
             return true
+        }
+
+        /// Die letzten `n` wartenden Zeilen vor den Anfang der Tabelle setzen; das Sichtbare bleibt stehen.
+        private func prepend(_ n: Int) {
+            let n = min(n, staged.count)
+            guard n > 0 else { return }
+            let block = Array(staged.suffix(n))
+            staged.removeLast(n)
+            keepingPlace {
+                take(block + rows)
+                table.insertRows(at: IndexSet(0..<n), withAnimation: [])
+            }
+        }
+
+        private func take(_ new: [TimelineRow]) {
+            rows = new
+            index = Dictionary(new.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
         }
 
         /// Eine Blase meldet ihre echte Höhe. Sammeln und gebündelt übernehmen; eine Zeile, die ständig andere Werte
@@ -669,6 +725,10 @@ struct ChatHistory: NSViewRepresentable {
             var changed = IndexSet()
             for (id, h) in reported {
                 guard let i = index[id] else { continue }
+                #if DEBUG
+                Self.debugCorrections += 1
+                Self.debugCorrectionLog.append("Zeile \(i)/\(rows.count) \(id.prefix(12)): \(heights[id].map { "\($0)" } ?? "ungemessen") -> \(h), Breite \(width)")
+                #endif
                 heights[id] = h
                 reportCount[id, default: 0] += 1
                 changed.insert(i)
@@ -682,21 +742,28 @@ struct ChatHistory: NSViewRepresentable {
             let w = scrollView?.contentSize.width ?? 0
             guard w > 1 else { return }
             if abs(w - width) > 0.5 {
+                // Blasen sind höchstens 560 breit: ab 700 ändert sich an den Zeilenhöhen nichts mehr
+                let same = width > 1 && min(w, 700) == min(width, 700)
                 width = w
+                if same {
+                    if stickToBottom { scrollToBottom(animated: false) }
+                    return
+                }
                 heights = [:]
+                fresh = []
                 reported = [:]
                 reportCount = [:]
+                guard positioned else { positionInitially(); return }
                 guard !rows.isEmpty else { return }
                 let vis = visibleRange
                 let anchor = captureAnchor()
                 measureMissing((vis.lowerBound - 5)..<(vis.upperBound + 5))
                 withoutAnimation { table.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count)) }
-                if stickToBottom || !positioned { scrollToBottom(animated: false) } else { restore(anchor) }
+                if stickToBottom { scrollToBottom(animated: false) } else { restore(anchor) }
                 startPump()
             } else if stickToBottom {
                 scrollToBottom(animated: false)
             }
-            if !positioned { positionInitially() }
         }
 
         private var visibleRange: Range<Int> {
@@ -714,7 +781,7 @@ struct ChatHistory: NSViewRepresentable {
 
         /// Höhen/Zeilen ändern, ohne dass sich das Sichtbare verschiebt (unten bleibt unten)
         private func keepingPlace(_ change: () -> Void) {
-            let bottom = scrollView?.isNearBottom ?? true
+            let bottom = wantsBottom
             let anchor = captureAnchor()
             applying = true
             withoutAnimation(change)
@@ -727,53 +794,53 @@ struct ChatHistory: NSViewRepresentable {
         func applyTimeline() {
             appliedVersion = timeline.version
             let new = timeline.rows
-            let old = rows
-            let nearBottom = scrollView?.isNearBottom ?? true
             for id in timeline.changed { heights[id] = nil; reportCount[id] = nil }
-            func take() {
-                rows = new
-                index = Dictionary(new.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
-            }
             textSelection.update(rows: new)
-            guard positioned else {
-                take()
-                table.reloadData()
-                positionInitially()
-                return
-            }
-            let oldIDs = old.map(\.id), newIDs = new.map(\.id)
-            let added = newIDs.count - oldIDs.count
+            guard positioned else { positionInitially(); return }
+            // Tabelle zeigt weiter dasselbe Ende des Verlaufs; was davor neu ist, wartet auf seine Höhen
+            let place = Dictionary(new.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            let start = rows.lazy.compactMap { place[$0.id] }.first ?? max(0, new.count - 30)
+            let shown = Array(new[start...])
+            staged = Array(new[..<start])
+            let oldIDs = rows.map(\.id), newIDs = shown.map(\.id)
+            let changedIDs = Set(timeline.changed)
+            let nearBottom = scrollView?.isNearBottom ?? true, atBottom = wantsBottom
             let anchor = captureAnchor()
-            applying = true
-            withoutAnimation {
-                if added >= 0 && newIDs.suffix(oldIDs.count).elementsEqual(oldIDs) {
-                    take()                                    // unverändert oder ältere Seite davor
-                    if added > 0 { table.insertRows(at: IndexSet(0..<added), withAnimation: []) }
-                } else if added > 0 && newIDs.prefix(oldIDs.count).elementsEqual(oldIDs) {
-                    take()                                    // neue Einträge unten
-                    measureMissing(oldIDs.count..<newIDs.count)
-                    table.insertRows(at: IndexSet(oldIDs.count..<newIDs.count), withAnimation: [])
-                } else {
-                    take()
-                    table.reloadData()
+            var structure = false
+            if newIDs != oldIDs || !changedIDs.isDisjoint(with: newIDs) {
+                applying = true
+                withoutAnimation {
+                    take(shown)
+                    if newIDs == oldIDs {
+                        // nur Inhalte
+                    } else if newIDs.count > oldIDs.count && newIDs.prefix(oldIDs.count).elementsEqual(oldIDs) {
+                        measureMissing(oldIDs.count..<newIDs.count)
+                        table.insertRows(at: IndexSet(oldIDs.count..<newIDs.count), withAnimation: [])
+                    } else {
+                        table.reloadData()
+                    }
+                    structure = newIDs != oldIDs
+                    // sichtbare geänderte Zeilen an Ort und Stelle neu zeichnen, unsichtbare holen sich den Stand beim Anzeigen
+                    measureMissing(visibleRange)
+                    // wenige Änderungen (etwa „übertragen“ kurz nach dem Ablegen) auch außerhalb des Sichtbaren sofort messen:
+                    // sonst stünde die Zeile bis zum Hinscrollen mit geschätzter Höhe da
+                    if changedIDs.count <= 10 { for i in changedIDs.compactMap({ index[$0] }) { measureMissing(i..<(i + 1)) } }
+                    refreshCells(changedIDs)
+                    let changed = IndexSet(changedIDs.compactMap { index[$0] })
+                    if !changed.isEmpty { table.noteHeightOfRows(withIndexesChanged: changed) }
                 }
-                // sichtbare geänderte Zeilen an Ort und Stelle neu zeichnen, unsichtbare holen sich den Stand beim Anzeigen
-                let vis = visibleRange
-                measureMissing(vis)
-                refreshCells(Set(timeline.changed))
-                let changed = IndexSet(timeline.changed.compactMap { index[$0] })
-                if !changed.isEmpty { table.noteHeightOfRows(withIndexesChanged: changed) }
-            }
-            let newLast = newIDs.last
-            if newLast != oldIDs.last, let newLast, nearBottom || new.last?.mine == true, index[newLast] != nil {
+                // Nur ein hier geschriebener Eintrag holt den Verlauf nach unten; einer von einem anderen Gerät nur,
+                // wenn man ohnehin unten ist – sonst springt es beim Lesen weg.
+                let added = structure && newIDs.last != oldIDs.last && index[oldIDs.last ?? ""] != nil
+                if added, nearBottom || (shown.last?.mine == true && shown.last?.deviceSymbol == nil) {
+                    scrollToBottom(animated: true)
+                } else if atBottom {
+                    scrollToBottom(animated: false)
+                } else {
+                    restore(anchor)
+                }
                 applying = false
-                scrollToBottom(animated: true)
-            } else if nearBottom && timeline.change != .prepend {
-                scrollToBottom(animated: false)
-            } else {
-                restore(anchor)
             }
-            applying = false
             startPump()
         }
 
@@ -787,9 +854,19 @@ struct ChatHistory: NSViewRepresentable {
 
         private func positionInitially() {
             guard !positioned, width > 1, timeline.loaded, appliedVersion >= 0, let sv = scrollView else { return }
-            // so viele Zeilen genau messen, wie unten ins Fenster passen; der Rest folgt in Häppchen
-            measureMissing((rows.count - 25)..<rows.count)
-            withoutAnimation { table.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count)) }
+            // nur das Ende zeigen (genau gemessen, zwei Fensterhöhen); der Rest folgt in Häppchen
+            let all = timeline.rows
+            var n = 0, sum: CGFloat = 0
+            while n < all.count, n < 40, sum < sv.contentSize.height * 2 {
+                n += 1
+                let r = all[all.count - n]
+                let h = heights[r.id] ?? measure(r)
+                heights[r.id] = h
+                sum += h
+            }
+            take(Array(all.suffix(n)))
+            staged = Array(all.dropLast(n))
+            table.reloadData()
             positioned = true
             if let id = pendingScroll { pendingScroll = nil; scroll(to: id, animated: false) } else { scrollToBottom(animated: false) }
             sv.alphaValue = 1
@@ -839,7 +916,11 @@ struct ChatHistory: NSViewRepresentable {
                 var bad = 0
                 table.enumerateAvailableRowViews { rv, i in
                     guard self.rows.indices.contains(i), rv.frame.intersects(self.table.visibleRect) else { return }
-                    if abs(self.measure(self.rows[i]) - rv.frame.height) > 1.5 { bad += 1 }
+                    let m = self.measure(self.rows[i])
+                    if abs(m - rv.frame.height) > 1.5 {
+                        bad += 1
+                        log += "  \(self.rows[i].message.kind) gemessen \(m) Tabelle \(rv.frame.height) gemerkt \(self.heights[self.rows[i].id] ?? -1) Korrekturen \(self.reportCount[self.rows[i].id] ?? 0) neu=\(self.rows[i].unreadCount ?? 0) bild=\(self.rows[i].thumbURL != nil)\n"
+                    }
                 }
                 note("Unten: am Ende=\(sv.isNearBottom), sichtbare Zeilen mit falscher Hoehe=\(bad)")
                 beat.invalidate()
@@ -862,8 +943,8 @@ struct ChatHistory: NSViewRepresentable {
         // MARK: Scrollen
 
         private func scrolled() {
-            guard positioned, !applying, let sv = scrollView, timeline.hasOlder else { return }
-            if sv.contentView.bounds.minY < 2500 { timeline.loadOlder() }
+            guard positioned, !applying, staged.isEmpty, let sv = scrollView, timeline.hasOlder else { return }
+            if sv.contentView.bounds.minY < max(6000, 6 * sv.contentView.bounds.height) { timeline.loadOlder() }
         }
 
         private func captureAnchor() -> (id: String, delta: CGFloat)? {
@@ -881,11 +962,23 @@ struct ChatHistory: NSViewRepresentable {
 
         func scrollToBottom(animated: Bool) {
             guard let sv = scrollView else { return }
-            sv.setOffset(.greatestFiniteMagnitude, animated: animated)
+            following = animated ? CACurrentMediaTime() + 1 : 0
+            sv.setOffset(.greatestFiniteMagnitude, animated: animated) { [weak self] in
+                // unterwegs kann noch etwas gewachsen sein
+                guard let self, self.following > 0 else { return }
+                self.following = 0
+                self.scrollView?.setOffset(.greatestFiniteMagnitude, animated: false)
+            }
         }
+
+        /// läuft gerade eine Bewegung nach ganz unten? Dann gilt das Ziel, nicht die Zwischenposition.
+        private var following: CFTimeInterval = 0
+        private var wantsBottom: Bool { scrollView?.isAtBottom ?? true || CACurrentMediaTime() < following }
 
         func scroll(to id: String, animated: Bool) {
             guard positioned else { pendingScroll = id; return }
+            // Ziel wartet noch: alles bis dorthin (geschätzt) einsetzen, um das Ziel herum genau messen
+            if index[id] == nil, let k = staged.firstIndex(where: { $0.id == id }) { prepend(staged.count - max(0, k - 20)); startPump() }
             guard let i = index[id], let sv = scrollView else { return }
             let done = measureMissing((i - 12)..<(i + 12))
             if !done.isEmpty { withoutAnimation { table.noteHeightOfRows(withIndexesChanged: done) } }
@@ -950,14 +1043,22 @@ final class HistoryScrollView: NSScrollView {
 
     private var maxOffset: CGFloat { max(-contentInsets.top, (documentView?.frame.height ?? 0) + contentInsets.bottom - contentView.bounds.height) }
     var isNearBottom: Bool { maxOffset - contentView.bounds.minY < 80 }
+    /// wirklich ganz unten – nur dann hält der Verlauf das Ende fest
+    var isAtBottom: Bool { maxOffset - contentView.bounds.minY < 2 }
 
-    func setOffset(_ y: CGFloat, animated: Bool) {
+    var onUserScroll: (() -> Void)?
+    override func scrollWheel(with e: NSEvent) {
+        onUserScroll?()
+        super.scrollWheel(with: e)
+    }
+
+    func setOffset(_ y: CGFloat, animated: Bool, done: (@MainActor () -> Void)? = nil) {
         let p = NSPoint(x: 0, y: min(max(-contentInsets.top, y), maxOffset))
         if animated {
-            NSAnimationContext.runAnimationGroup { c in
+            NSAnimationContext.runAnimationGroup({ c in
                 c.duration = 0.2
                 contentView.animator().setBoundsOrigin(p)
-            }
+            }, completionHandler: { MainActor.assumeIsolated { done?() } })
         } else {
             contentView.setBoundsOrigin(p)
         }

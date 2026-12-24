@@ -81,10 +81,12 @@ nonisolated final class SQLiteDB {
         defer { sqlite3_finalize(st) }
         var rows: [Row] = []
         let n = sqlite3_column_count(st)
+        let names = (0..<n).map { String(cString: sqlite3_column_name(st, $0)) }  // einmal je Abfrage, nicht je Zeile
         while sqlite3_step(st) == SQLITE_ROW {
             var r = Row()
+            r.v.reserveCapacity(Int(n))
             for i in 0..<n {
-                let name = String(cString: sqlite3_column_name(st, i))
+                let name = names[Int(i)]
                 switch sqlite3_column_type(st, i) {
                 case SQLITE_INTEGER: r.v[name] = sqlite3_column_int64(st, i)
                 case SQLITE_FLOAT: r.v[name] = sqlite3_column_double(st, i)

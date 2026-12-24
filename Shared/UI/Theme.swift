@@ -224,9 +224,9 @@ struct PreviewText: View {
     var body: some View {
         let p = Text(prefix.map { $0 + ": " } ?? "")
         if let sym = message.kindSymbol {
-            p + Text(Image(systemName: sym)) + Text(" " + message.preview)
+            p + Text(Image(systemName: sym)) + Text(" " + message.preview.prefix(300))
         } else {
-            p + Text(message.preview)
+            p + Text(message.preview.prefix(300))
         }
     }
 }

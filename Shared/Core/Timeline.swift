@@ -123,6 +123,8 @@ nonisolated final class TimelineLoader: @unchecked Sendable {
                       room, count - 1)?.dbl("created_at")
     }
 
+    func summaries(myDevice: String, archived: Bool) -> [RoomSummary] { LocalStore.summaries(db, myDevice: myDevice, archived: archived) }
+
     func hasOlder(room: String, than t: Double?) -> Bool {
         guard let t else { return false }
         return db.one("SELECT 1 AS x FROM messages WHERE room_id=? AND deleted=0 AND created_at<? LIMIT 1", room, t) != nil
@@ -196,6 +198,10 @@ nonisolated final class TimelineLoader: @unchecked Sendable {
             }
         }
 
+        #if os(macOS)
+        // Texte gleich hier im Hintergrund umbrechen – der Haupt-Thread fragt danach nur noch fertige Größen ab
+        BubbleText.prepare(msgs.filter { $0.kind == .text }.map(\.body))
+        #endif
         return msgs.map { m in
             var row = TimelineRow(message: m)
             row.mine = m.authorId == p.me
@@ -322,18 +328,22 @@ final class ChatTimeline {
         busy = true
         let first = !loaded
         let start = windowStart
+        let current = rows
         let previous = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let room = roomId
         let firstPage = Self.firstPage
         Task {
-            let r = await loader.run { l -> (rows: [TimelineRow], changed: [String], start: Double?, older: Bool, pinned: [Message]) in
+            let r = await loader.run { l -> (rows: [TimelineRow], changed: [String], same: Bool, start: Double?, older: Bool, pinned: [Message]) in
                 let s = first ? l.windowStart(room: room, count: firstPage) : start
                 let f = l.finalize(l.rows(p, from: s), p, previous: previous)
-                return (f.rows, f.changed, s, l.hasOlder(room: room, than: s), l.pinned(room: room))
+                let same = f.changed.isEmpty && f.rows.count == current.count && zip(f.rows, current).allSatisfy { $0.id == $1.id }
+                return (f.rows, f.changed, same, s, l.hasOlder(room: room, than: s), l.pinned(room: room))
             }
             self.windowStart = r.start
-            self.publish(r.rows, changed: r.changed, change: first ? .initial : .update, older: r.older)
-            self.pinned = r.pinned
+            if first || !r.same || self.hasOlder != r.older {
+                self.publish(r.rows, changed: r.changed, change: first ? .initial : .update, older: r.older)
+            }
+            if self.pinned != r.pinned { self.pinned = r.pinned }
             self.finish()
         }
     }

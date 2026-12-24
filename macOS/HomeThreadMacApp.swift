@@ -10,8 +10,11 @@ struct HomeThreadMacApp: App {
             AppRoot()
                 .environment(model)
                 .frame(minWidth: 820, minHeight: 500)
+                .onAppear { HangWatch.shared.start() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in model.flushDrafts() }
                 #if DEBUG
                 .task { await Snapshot.runIfRequested() }
+                .task { await MacBench.runIfRequested(model) }
                 #endif
         }
         .defaultSize(width: 1200, height: 780)

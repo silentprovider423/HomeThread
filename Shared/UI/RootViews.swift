@@ -149,6 +149,7 @@ struct AppRoot: View {
                     model.writeShareRooms()
                 }
             } else if p != .active {
+                model.flushDrafts()
                 model.stopTimer()
                 model.writeShareRooms()
             }
@@ -169,7 +170,7 @@ struct AppRoot: View {
 ///   THREAD_RESET=1      lokale Daten vorher löschen
 ///   THREAD_OPEN=<Titel> diesen Chat öffnen (Screenshots)
 ///   THREAD_APPEARANCE=1|2  hell/dunkel erzwingen
-///   THREAD_PERF_SEED=1  synthetische Leistungsdaten (nur lokal, siehe PerfSeed)
+///   THREAD_PERF_SEED=1  synthetische Leistungsdaten (nur lokal, siehe PerfSeed); =lang: Chats mit sehr langen Texten
 enum DebugLogin {
     static func run(_ model: AppModel) async {
         let env = ProcessInfo.processInfo.environment
@@ -193,6 +194,7 @@ enum DebugLogin {
             FrameMonitor.shared.start()
             #endif
         }
+        if env["THREAD_PERF_SEED"] == "lang" { PerfSeed.runLong(model) }
         model.debugShowInfo = env["THREAD_SHOW"] == "info"
         if let open = env["THREAD_OPEN"], !open.isEmpty { model.debugOpen = open }
         if let menu = env["THREAD_MENU"], !menu.isEmpty { model.debugMenu = menu }

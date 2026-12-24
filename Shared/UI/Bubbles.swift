@@ -73,6 +73,7 @@ struct MessageBubble: View {
     @State private var hover = false
     @State private var showMenu = false
     @Environment(\.macTextSelection) private var textSelection
+    @Environment(\.bubbleMeasuring) private var measuring
     #endif
 
     var message: Message { row.message }
@@ -181,8 +182,12 @@ struct MessageBubble: View {
         case .text:
             #if os(macOS)
             // Mac: eigene Textdarstellung, damit sich über mehrere Einträge hinweg markieren lässt (MacTextSelection)
-            SelectableBubbleText(row: row.id, text: row.rich?.value ?? AttributedString(message.body), selection: textSelection)
-                .accessibilityIdentifier("bubble.text.\(message.body.prefix(40))")
+            if measuring {
+                BubbleTextSize(text: BubbleText.get(row.rich ?? RichText.make(message.body))) {}
+            } else {
+                SelectableBubbleText(row: row.id, text: BubbleText.get(row.rich ?? RichText.make(message.body)), selection: textSelection)
+                    .accessibilityIdentifier("bubble.text.\(message.body.prefix(40))")
+            }
             #else
             Text(row.rich?.value ?? AttributedString(message.body))
                 .textSelection(.enabled)

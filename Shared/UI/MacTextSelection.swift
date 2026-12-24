@@ -15,11 +15,12 @@ final class MacTextSelection {
 
     private(set) var anchor: Point?
     private(set) var focus: Point?
-    /// Reihenfolge der Einträge im Verlauf und ihr reiner Text (für die Bereiche und zum Kopieren)
-    private var order: [String] = []
+    /// Reihenfolge der Einträge im Verlauf; ihr reiner Text wird erst beim Markieren geholt
+    private var rows: [TimelineRow] = []
     private var position: [String: Int] = [:]
-    private var texts: [String: String] = [:]
-    private var views: [String: WeakText] = [:]
+    /// Alle lebenden Textblasen. Die Tabelle hält wiederverwendbare Zellen vor, deshalb kann es zu einem Eintrag kurz zwei
+    /// geben – gefragt werden immer nur die, die gerade im Fenster stehen.
+    private let views = NSHashTable<SelectableTextView>.weakObjects()
     var openURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     /// aus, solange die Mehrfachauswahl läuft (dann gehört der Klick dem Haken)
@@ -33,8 +34,6 @@ final class MacTextSelection {
     private var lastDrag: NSEvent?
     private var autoscroll: Timer?
 
-    private final class WeakText { weak var view: SelectableTextView?; init(_ v: SelectableTextView) { view = v } }
-
     var hasSelection: Bool {
         guard let a = anchor, let f = focus else { return false }
         return a != f
@@ -42,30 +41,29 @@ final class MacTextSelection {
 
     // MARK: Einträge und Blasen
 
-    func update(rows: [TimelineRow]) {
-        order = rows.map(\.id)
-        position = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        var t: [String: String] = [:]
-        for r in rows where r.message.kind == .text { t[r.id] = String((r.rich?.value ?? AttributedString(r.message.body)).characters) }
-        texts = t
-        if let a = anchor, position[a.row] == nil { clear() }
+    func update(rows new: [TimelineRow]) {
+        rows = new
+        position = Dictionary(new.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        if let a = anchor, let f = focus, position[a.row] == nil || position[f.row] == nil { clear() }
+    }
+
+    private func text(at i: Int) -> NSString? {
+        guard rows[i].message.kind == .text else { return nil }
+        return (rows[i].rich.map { BubbleText.get($0).attributed.string } ?? rows[i].message.body) as NSString
     }
 
     func register(_ v: SelectableTextView, row: String) {
-        views[row] = WeakText(v)
+        v.row = row
+        views.add(v)
         v.applySelection(range(for: row))
-    }
-
-    func unregister(_ v: SelectableTextView, row: String) {
-        if views[row]?.view === v { views[row] = nil }
     }
 
     /// Markierter Teil eines Eintrags (nil = nichts)
     func range(for row: String) -> NSRange? {
         guard hasSelection, let a = anchor, let f = focus, let pa = position[a.row], let pf = position[f.row],
-              let pr = position[row], let len = texts[row].map({ ($0 as NSString).length }) else { return nil }
+              let pr = position[row] else { return nil }
         let (s, e, ps, pe) = (pa, a.index) <= (pf, f.index) ? (a, f, pa, pf) : (f, a, pf, pa)
-        guard pr >= ps, pr <= pe else { return nil }
+        guard pr >= ps, pr <= pe, let len = text(at: pr)?.length else { return nil }
         let from = pr == ps ? min(s.index, len) : 0
         let to = pr == pe ? min(e.index, len) : len
         return to > from ? NSRange(location: from, length: to - from) : nil
@@ -85,23 +83,30 @@ final class MacTextSelection {
     }
 
     private func refresh() {
-        for (row, w) in views { w.view?.applySelection(range(for: row)) }
+        for v in views.allObjects { v.applySelection(range(for: v.row)) }
     }
 
     /// Markierter Text, Einträge durch Leerzeile getrennt
     var selectedText: String {
         guard hasSelection, let a = anchor, let f = focus, let pa = position[a.row], let pf = position[f.row] else { return "" }
-        return order[min(pa, pf)...max(pa, pf)].compactMap { row -> String? in
-            guard let r = range(for: row), let t = texts[row] else { return nil }
-            return (t as NSString).substring(with: r)
+        return (min(pa, pf)...max(pa, pf)).compactMap { i -> String? in
+            guard let r = range(for: rows[i].id), let t = text(at: i) else { return nil }
+            return t.substring(with: r)
         }.joined(separator: "\n\n")
     }
 
     // MARK: Maus und Tastatur
 
+    #if DEBUG
+    static weak var debugCurrent: MacTextSelection?
+    #endif
+
     func start() {
         guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .keyDown]) { [weak self] e in
+        #if DEBUG
+        Self.debugCurrent = self
+        #endif
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .keyDown]) { [weak self] e in
             guard let self else { return e }
             // Ereignisse kommen immer auf dem Haupt-Thread an; true = selbst behandelt, nicht weitergeben
             nonisolated(unsafe) let event = e
@@ -121,7 +126,7 @@ final class MacTextSelection {
         case .leftMouseDown:
             guard enabled, let (row, view) = textView(at: e), !e.modifierFlags.contains(.control) else {
                 // Klick daneben hebt die Markierung auf (der Klick selbst geht normal weiter)
-                if hasSelection, e.window === views.values.first(where: { $0.view != nil })?.view?.window { clear() }
+                if hasSelection, !liveViews(in: e.window).isEmpty { clear() }
                 return false
             }
             let i = view.characterIndex(at: e.locationInWindow, clamp: true)
@@ -156,18 +161,36 @@ final class MacTextSelection {
                 openURL(url)
             }
             return true
+        case .rightMouseDown:
+            // Rechtsklick auf markierten Text: genau die Markierung kopieren (sonst das übliche Menü des Eintrags)
+            guard hasSelection, let (row, view) = textView(at: e), let r = range(for: row),
+                  NSLocationInRange(view.characterIndex(at: e.locationInWindow, clamp: true), NSRange(location: r.location, length: r.length + 1))
+            else { return false }
+            let menu = NSMenu()
+            let item = NSMenuItem(title: String(localized: "Auswahl kopieren"), action: #selector(SelectableTextView.copyMarked(_:)), keyEquivalent: "")
+            item.target = view
+            view.onCopyMarked = { [weak self] in self?.copy() }
+            menu.addItem(item)
+            NSMenu.popUpContextMenu(menu, with: e, for: view)
+            return true
         case .keyDown:
             guard hasSelection else { return false }
             if e.keyCode == 53 { clear(); return true }  // Esc
             if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "c", !inputHasSelection(e.window) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(selectedText, forType: .string)
+                copy()
                 return true
             }
             return false
         default:
             return false
         }
+    }
+
+    private func copy() {
+        let t = selectedText
+        guard !t.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(t, forType: .string)
     }
 
     /// Eingabefeld hat selbst eine Markierung → ⌘C gehört ihm
@@ -177,7 +200,8 @@ final class MacTextSelection {
     }
 
     fileprivate func liveViews(in window: NSWindow?) -> [(String, SelectableTextView)] {
-        views.compactMap { row, w in w.view.flatMap { $0.window === window && $0.window != nil ? (row, $0) : nil } }
+        guard let window else { return [] }
+        return views.allObjects.compactMap { $0.window === window ? ($0.row, $0) : nil }
     }
 
     private func textView(at e: NSEvent) -> (String, SelectableTextView)? {
@@ -295,7 +319,14 @@ extension MacTextSelection {
 /// Text einer Blase am Mac: zeichnet selbst (für die Markierung über mehrere Blasen), Links anklickbar.
 final class SelectableTextView: NSTextView {
     private var highlighted: NSRange?
+    /// Eintrag, dessen Text gerade gezeigt wird
+    var row = ""
+    var shown: BubbleText?
+    var onCopyMarked: (() -> Void)?
+    @objc func copyMarked(_ sender: Any?) { onCopyMarked?() }
     var length: Int { (string as NSString).length }
+    /// gerade (teilweise) blau hinterlegt
+    var isMarked: Bool { highlighted != nil }
 
     convenience init() {
         let storage = NSTextStorage()
@@ -361,67 +392,34 @@ final class SelectableTextView: NSTextView {
         guard i < length, let v = textStorage?.attribute(.link, at: i, effectiveRange: nil) else { return nil }
         return (v as? URL) ?? (v as? String).flatMap(URL.init(string:))
     }
-
-    /// Höhe und benötigte Breite bei höchstens `width`
-    func fittingSize(width: CGFloat) -> CGSize {
-        guard let lm = layoutManager, let tc = textContainer else { return .zero }
-        tc.containerSize = NSSize(width: width, height: .greatestFiniteMagnitude)
-        lm.ensureLayout(for: tc)
-        let used = lm.usedRect(for: tc)
-        return CGSize(width: min(width, ceil(used.width) + 1), height: ceil(used.height))
-    }
 }
 
 /// SwiftUI-Hülle der Blasen-Texte am Mac
 struct SelectableBubbleText: NSViewRepresentable {
     let row: String
-    let text: AttributedString
+    let text: BubbleText
     let selection: MacTextSelection?
 
     func makeNSView(context: Context) -> SelectableTextView {
         let v = SelectableTextView()
         v.linkTextAttributes = [.foregroundColor: NSColor(Theme.link), .cursor: NSCursor.pointingHand]
-        v.setContent(Self.convert(text))
-        v.setAccessibilityLabel(String(text.characters))
-        selection?.register(v, row: row)
+        show(v)
         return v
     }
 
-    func updateNSView(_ v: SelectableTextView, context: Context) {
-        v.setContent(Self.convert(text))
+    func updateNSView(_ v: SelectableTextView, context: Context) { show(v) }
+
+    private func show(_ v: SelectableTextView) {
+        if v.shown !== text {
+            v.shown = text
+            v.setContent(text.attributed)
+            v.setAccessibilityLabel(text.attributed.string)
+        }
         selection?.register(v, row: row)
     }
 
-    static func dismantleNSView(_ v: SelectableTextView, coordinator: ()) {}
-
     func sizeThatFits(_ proposal: ProposedViewSize, nsView v: SelectableTextView, context: Context) -> CGSize? {
-        v.fittingSize(width: proposal.width ?? 560)
-    }
-
-    /// Formatierten Text (fett, kursiv, Links) in AppKit-Attribute übersetzen
-    static func convert(_ a: AttributedString) -> NSAttributedString {
-        let base = NSFont.systemFont(ofSize: 14)
-        let out = NSMutableAttributedString()
-        let color = NSColor(Theme.text1Bubble), link = NSColor(Theme.link)
-        for run in a.runs {
-            let s = String(a[run.range].characters)
-            var font = base
-            if let i = run.inlinePresentationIntent {
-                var traits: NSFontDescriptor.SymbolicTraits = []
-                if i.contains(.stronglyEmphasized) { traits.insert(.bold) }
-                if i.contains(.emphasized) { traits.insert(.italic) }
-                if i.contains(.code) { font = .monospacedSystemFont(ofSize: 13, weight: .regular) }
-                if !traits.isEmpty { font = NSFont(descriptor: font.fontDescriptor.withSymbolicTraits(traits), size: font.pointSize) ?? font }
-            }
-            var attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
-            if let url = run.link {
-                attrs[.link] = url
-                attrs[.foregroundColor] = link
-            }
-            if run.inlinePresentationIntent?.contains(.strikethrough) == true { attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
-            out.append(NSAttributedString(string: s, attributes: attrs))
-        }
-        return out
+        text.fitting(proposal.width)
     }
 }
 

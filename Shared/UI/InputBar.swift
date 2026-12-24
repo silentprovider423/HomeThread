@@ -12,7 +12,9 @@ struct InputBar: View {
     var onAttach: (Attach) -> Void
     @State private var recorder = VoiceRecorder()
     @State private var micDenied = false
-    @FocusState private var focused: Bool
+    #if os(macOS)
+    @State private var field = MacMessageField.Handle()
+    #endif
 
     @State private var showAttach = false
     @State private var pendingAttach: Attach?
@@ -37,9 +39,9 @@ struct InputBar: View {
             Theme.hairline.frame(height: 0.5)
             #endif
             VStack(spacing: 6) {
-                if let r = replyTo { banner(title: String(localized: "Antwort auf"), text: r.preview, icon: "arrowshape.turn.up.left") { replyTo = nil } }
+                if let r = replyTo { banner(title: String(localized: "Antwort auf"), text: String(r.preview.prefix(300)), icon: "arrowshape.turn.up.left") { replyTo = nil } }
                 if let e = editing {
-                    banner(title: String(localized: "Bearbeiten"), text: e.preview, icon: "pencil") { editing = nil; text = "" }
+                    banner(title: String(localized: "Bearbeiten"), text: String(e.preview.prefix(300)), icon: "pencil") { editing = nil; text = "" }
                 }
                 if !mentionHits.isEmpty && !recorder.isRecording { mentionBar }
                 if recorder.isRecording { recordingBar } else { inputRow }
@@ -123,34 +125,20 @@ struct InputBar: View {
             .accessibilityIdentifier("input.attach")
             .accessibilityLabel(Text("Anhang"))
 
-            TextField("Neue Nachricht…", text: $text, axis: .vertical)
-                .lineLimit(1...10)
-                .textFieldStyle(.plain)
-                .font(.system(size: 14))
-                .focused($focused)
-                .accessibilityIdentifier("input.text")
-                // ⌘V mit Bild oder Dateien in der Zwischenablage: als Foto bzw. Datei ablegen (Text fügt das Feld selbst ein)
-                .onKeyPress(characters: ["v"], phases: .down) { press in
-                    guard press.modifiers.contains(.command), pasteAttachments() else { return .ignored }
-                    return .handled
-                }
-                .onKeyPress(.return, phases: .down) { press in
-                    // ⇧↩ (bzw. ⌥↩) = neue Zeile an der Schreibmarke; ↩ legt ab (oder ⌘↩, je nach Einstellung)
-                    if press.modifiers.contains(.shift) || press.modifiers.contains(.option)
-                        || (!model.returnSends && !press.modifiers.contains(.command)) {
-                        if let editor = NSApp.keyWindow?.firstResponder as? NSTextView {
-                            editor.insertNewlineIgnoringFieldEditor(nil)
-                        } else {
-                            text += "\n"
-                        }
-                        return .handled
+            MacMessageField(text: $text, handle: field, onReturn: { mods in
+                // ⇧↩ (bzw. ⌥↩) = neue Zeile an der Schreibmarke; ↩ legt ab (oder ⌘↩, je nach Einstellung)
+                if mods.contains(.shift) || mods.contains(.option) || (!model.returnSends && !mods.contains(.command)) { return false }
+                submit()
+                return true
+            }, onPaste: pasteAttachments)  // ⌘V mit Bild oder Dateien: als Foto bzw. Datei ablegen
+                .overlay(alignment: .topLeading) {
+                    if text.isEmpty {
+                        Text("Neue Nachricht…").font(.system(size: 14)).foregroundStyle(.tertiary).allowsHitTesting(false).accessibilityHidden(true)
                     }
-                    submit()
-                    return .handled
                 }
 
             Button {
-                focused = true
+                field.focus()
                 NSApp.orderFrontCharacterPalette(nil)
             } label: { barIcon("face.smiling") }
             .buttonStyle(.plain)

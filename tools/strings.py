@@ -96,7 +96,7 @@ EN = {
     "Kein Zugriff auf das Mikrofon": "No microphone access",
     "Kein Zugriff auf den Standort – verschiebe die Karte oder suche einen Ort.": "No location access – move the map or search for a place.",
     "Keine Medien": "No Media", "Keine Verbindung zum Server": "No connection to the server",
-    "Keine weiteren Personen auf deinem Server.": "No other people on your server.", "Konto": "Account", "Kopieren": "Copy",
+    "Keine weiteren Personen auf deinem Server.": "No other people on your server.", "Konto": "Account", "Kopieren": "Copy", "Auswahl kopieren": "Copy Selection",
     "Lege einen Chat oder eine Gruppe an – zum Beispiel „Einkauf“, „Ideen“ oder „Urlaub“.":
         "Create a chat or a group – for example “Groceries”, “Ideas” or “Holidays”.",
     "Löschen": "Delete", "Lösen": "Unpin", "Medien": "Media", "Medien & Dateien": "Media & Files",

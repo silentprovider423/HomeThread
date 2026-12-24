@@ -1155,6 +1155,22 @@
         }
       }
     },
+    "Auswahl kopieren": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auswahl kopieren"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Selection"
+          }
+        }
+      }
+    },
     "Auswählen …": {
       "localizations": {
         "de": {
@@ -1999,22 +2015,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "The selection is copied into the chat you choose. The original stays where it is."
-          }
-        }
-      }
-    },
-    "Die Datei ist zu groß (höchstens 95 MB).": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Die Datei ist zu groß (höchstens 95 MB)."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The file is too large (95 MB max)."
           }
         }
       }

@@ -107,7 +107,8 @@ nonisolated struct Payload: Codable, Hashable {
     }
 
     static func decode(_ s: String) -> Payload {
-        (try? JSONDecoder().decode(Payload.self, from: Data(s.utf8))) ?? Payload()
+        if s.isEmpty || s == "{}" { return Payload() }
+        return (try? JSONDecoder().decode(Payload.self, from: Data(s.utf8))) ?? Payload()
     }
 
     var json: String {
@@ -175,7 +176,7 @@ nonisolated struct Message: Identifiable, Hashable {
 
     /// Text nur aus 1–3 Emojis → groß und ohne Sprechblase anzeigen (wie im Messenger). nil = normaler Text.
     var largeEmojiCount: Int? {
-        guard kind == .text else { return nil }
+        guard kind == .text, body.utf8.count < 200 else { return nil }  // lange Texte gar nicht erst durchsuchen
         let chars = body.filter { !$0.isWhitespace }
         guard (1...3).contains(chars.count),
               chars.allSatisfy({ c in c.unicodeScalars.contains { $0.properties.isEmojiPresentation }

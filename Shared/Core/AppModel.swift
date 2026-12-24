@@ -566,6 +566,46 @@ final class AppModel {
 
     @ObservationIgnored private var summaryCache: [Bool: (Int, [RoomSummary])] = [:]
 
+    #if os(macOS)
+    /// Chat-Liste für die Spalte links: zeigt den letzten Stand sofort und holt den neuen im Hintergrund (eigene Verbindung).
+    /// Bei Hunderten Chats kostet die Abfrage bei jeder kleinen Änderung sonst spürbar Zeit auf dem Haupt-Thread.
+    func listSummaries(archived: Bool) -> [RoomSummary] {
+        let _ = listVersion
+        let now = revision
+        guard let store, let old = shownList[archived], old.path == store.db.path else {
+            guard let store else { return [] }
+            let list = summaries(archived: archived)
+            shownList[archived] = (store.db.path, now, list)
+            return list
+        }
+        if old.revision != now { refreshList(archived) }
+        return old.list
+    }
+
+    private(set) var listVersion = 0
+    @ObservationIgnored private var shownList: [Bool: (path: String, revision: Int, list: [RoomSummary])] = [:]
+    @ObservationIgnored private var listLoader: (path: String, loader: TimelineLoader)?
+    @ObservationIgnored private var listBusy: Set<Bool> = []
+
+    private func refreshList(_ archived: Bool) {
+        guard let store, !listBusy.contains(archived) else { return }
+        let path = store.db.path
+        if listLoader?.path != path { listLoader = (try? TimelineLoader(path: path)).map { (path, $0) } }
+        guard let loader = listLoader?.loader else { return }
+        listBusy.insert(archived)
+        let device = myDevice, at = revision
+        Task {
+            let list = await loader.run { $0.summaries(myDevice: device, archived: archived) }
+            listBusy.remove(archived)
+            guard self.store?.db.path == path else { return }
+            let changed = shownList[archived]?.list != list
+            shownList[archived] = (path, at, list)
+            if changed { listVersion += 1 }
+            if revision != at { refreshList(archived) }  // inzwischen kam noch etwas dazu
+        }
+    }
+    #endif
+
     /// Chat-Liste je Stand (`revision`) nur einmal abfragen – Tippen in der Suche, Hover usw. fragen nicht neu.
     func summaries(archived: Bool) -> [RoomSummary] {
         let _ = revision
@@ -699,7 +739,25 @@ final class AppModel {
     }
 
     func saveDraft(_ room: String, _ text: String) {
-        store?.set("draft:\(room)", text.isEmpty ? nil : text)
+        // Tippen soll nicht bei jedem Buchstaben die Datenbank beschreiben; geleert (abgelegt) wird sofort
+        draftsToSave[room] = text
+        draftTask?.cancel()
+        if text.isEmpty { flushDrafts(); return }
+        draftTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            if !Task.isCancelled { self?.flushDrafts() }
+        }
+    }
+
+    @ObservationIgnored private var draftsToSave: [String: String] = [:]
+    @ObservationIgnored private var draftTask: Task<Void, Never>?
+
+    func draft(_ room: String) -> String? { draftsToSave[room] ?? store?.get("draft:\(room)") }
+
+    func flushDrafts() {
+        guard !draftsToSave.isEmpty else { return }
+        for (room, text) in draftsToSave { store?.set("draft:\(room)", text.isEmpty ? nil : text) }
+        draftsToSave = [:]
         summaryCache = [:]
     }
 
