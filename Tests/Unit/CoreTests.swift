@@ -196,4 +196,15 @@ final class CoreTests: XCTestCase {
         Wallpaper.set(room: room, data: nil)
         XCTAssertNil(Wallpaper.url(room: room))
     }
+
+    @MainActor func testLinkMetadataFromHTML() {
+        let h = """
+        <html><head><title>Seite &amp; mehr</title><meta content='/bild.png' property="og:image">
+        <meta property="og:title" content="Tom's  &quot;Haus&quot;"></head>
+        """
+        XCTAssertEqual(LinkFetcher.meta("og:title", h), "Tom's \"Haus\"")
+        XCTAssertEqual(LinkFetcher.meta("og:image", h), "/bild.png")
+        XCTAssertEqual(LinkFetcher.title(h), "Seite & mehr")
+        XCTAssertNil(LinkFetcher.meta("og:title", "<html></html>"))
+    }
 }

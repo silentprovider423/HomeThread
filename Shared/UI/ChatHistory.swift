@@ -459,40 +459,106 @@ final class ChatTableView: UITableView {
 }
 
 #else
+import AppKit
 
-/// Mac: Verlauf als SwiftUI-Liste mit Scroll-Anker (`scrollPosition`) – gleiche vorbereitete Zeilen, gleiches
-/// Fenster-Laden wie auf dem iPhone; beim Voranstellen älterer Seiten bleibt die oberste sichtbare Zeile stehen.
-struct ChatHistory: View {
+/// Mac: Verlauf als NSTableView – gleiches Prinzip wie auf dem iPhone. Die frühere SwiftUI-Liste (LazyVStack mit
+/// Scroll-Anker) geriet bei verschieden hohen Blasen in eine endlose Layout-Schleife (100 % CPU, „reagiert nicht“).
+/// Hier bestimmt nur diese Klasse die Zeilenhöhen: einmal gemessen, je Breite gemerkt; Rückmeldungen einer Blase
+/// (z. B. Vorschaubild geladen) werden gesammelt, höchstens einmal je Durchlauf übernommen und je Zeile begrenzt.
+struct ChatHistory: NSViewRepresentable {
     let model: AppModel
     let timeline: ChatTimeline
+    /// nur damit SwiftUI bei neuen Ständen `updateNSView` aufruft
     let version: Int
     var highlight: String?
     var selection: Set<String>?
     var scrollRequest: ScrollRequest?
     var actions: BubbleActions
-    @State private var position = ScrollPosition(idType: String.self)
-    @State private var positioned = false
-    @State private var lastShown: String?
-    /// Markieren über mehrere Einträge (Klicken + Ziehen, ⌘C)
-    @State private var textSelection = MacTextSelection()
 
-    var body: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(timeline.rows) { row in
-                    TimelineRowView(row: row, highlighted: highlight == row.id, selected: selection.map { $0.contains(row.id) }, actions: actions)
-                        .onAppear { if row.id == timeline.rows.first?.id && positioned { timeline.loadOlder() } }
-                }
-            }
-            .scrollTargetLayout()
-            .padding(.top, 8).padding(.bottom, 12)
+    func makeCoordinator() -> Coordinator { Coordinator(model: model, timeline: timeline) }
+
+    func makeNSView(context: Context) -> HistoryScrollView {
+        let sv = HistoryScrollView()
+        context.coordinator.attach(sv)
+        return sv
+    }
+
+    func updateNSView(_ sv: HistoryScrollView, context: Context) {
+        let c = context.coordinator
+        c.actions = actions
+        if timeline.loaded && timeline.version != c.appliedVersion { c.applyTimeline() }
+        c.update(highlight: highlight, selection: selection)
+        if let r = scrollRequest, r.token != c.lastScrollToken {
+            c.lastScrollToken = r.token
+            c.scroll(to: r.id, animated: r.animated)
         }
-        .scrollPosition($position, anchor: .top)
-        .defaultScrollAnchor(.bottom)
-        .environment(\.macTextSelection, textSelection)
-        .onAppear {
+    }
+
+    static func dismantleNSView(_ sv: HistoryScrollView, coordinator: Coordinator) { coordinator.detach() }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+        let model: AppModel
+        let timeline: ChatTimeline
+        var actions = BubbleActions()
+        var appliedVersion = -1
+        var lastScrollToken: UUID?
+        /// Markieren über mehrere Einträge (Klicken + Ziehen, ⌘C)
+        private let textSelection = MacTextSelection()
+        private weak var scrollView: HistoryScrollView?
+        private let table = HistoryTableView()
+        private var rows: [TimelineRow] = []
+        private var index: [String: Int] = [:]
+        private var highlight: String?
+        private var selection: Set<String>?
+        private var positioned = false
+        private var pendingScroll: String?
+        private var applying = false
+        private var observer: NSObjectProtocol?
+
+        // Höhen
+        private var heights: [String: CGFloat] = [:]
+        private var width: CGFloat = 0
+        private var reported: [String: CGFloat] = [:]
+        private var reportScheduled = false
+        private var reportCount: [String: Int] = [:]
+        private var pump: Task<Void, Never>?
+        private lazy var sizer = NSHostingController(rootView: AnyView(EmptyView()))
+
+        init(model: AppModel, timeline: ChatTimeline) {
+            self.model = model
+            self.timeline = timeline
+        }
+
+        func attach(_ sv: HistoryScrollView) {
+            scrollView = sv
+            let col = NSTableColumn(identifier: .init("eintrag"))
+            col.resizingMask = .autoresizingMask
+            table.addTableColumn(col)
+            table.headerView = nil
+            table.style = .plain
+            table.backgroundColor = .clear
+            table.intercellSpacing = .zero
+            table.selectionHighlightStyle = .none
+            table.allowsTypeSelect = false
+            table.focusRingType = .none
+            table.usesAutomaticRowHeights = false
+            table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+            table.dataSource = self
+            table.delegate = self
+            sv.documentView = table
+            sv.drawsBackground = false
+            sv.hasVerticalScroller = true
+            sv.automaticallyAdjustsContentInsets = false
+            sv.contentInsets = NSEdgeInsets(top: 8, left: 0, bottom: 12, right: 0)
+            sv.alphaValue = 0
+            sv.onResize = { [weak self] stick in self?.resized(stickToBottom: stick) }
+            sv.contentView.postsBoundsChangedNotifications = true
+            observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: sv.contentView, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scrolled() }
+            }
+            let model = self.model
             textSelection.openURL = { url in if !model.open(link: url) { NSWorkspace.shared.open(url) } }
-            textSelection.update(rows: timeline.rows)
             textSelection.start()
             #if DEBUG
             if let f = ProcessInfo.processInfo.environment["THREAD_SELECT_TEST"] {
@@ -503,23 +569,408 @@ struct ChatHistory: View {
             }
             #endif
         }
-        .onDisappear { textSelection.stop() }
-        .onChange(of: version) { _, _ in textSelection.update(rows: timeline.rows) }
-        .onChange(of: selection == nil, initial: true) { _, off in textSelection.enabled = off }
-        .onChange(of: version) { _, _ in
-            if !positioned, let last = timeline.lastID {
-                position.scrollTo(id: last, anchor: .bottom)
-                positioned = true
-                lastShown = last
-            } else if timeline.change == .update, let last = timeline.lastID, last != lastShown {
-                lastShown = last
-                withAnimation { position.scrollTo(id: last, anchor: .bottom) }
+
+        func detach() {
+            pump?.cancel()
+            textSelection.stop()
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+            observer = nil
+        }
+
+        // MARK: Zeilen
+
+        private func content(_ row: TimelineRow, measuring: Bool = false) -> AnyView {
+            let model = self.model
+            let id = row.id
+            let v = TimelineRowView(row: row, highlighted: highlight == id, selected: selection.map { $0.contains(id) }, actions: actions)
+                .environment(model)
+                .environment(\.macTextSelection, measuring ? nil : textSelection)
+                .environment(\.openURL, OpenURLAction { url in model.open(link: url) ? .handled : .systemAction })
+                .fixedSize(horizontal: false, vertical: true)
+            if measuring { return AnyView(v) }
+            return AnyView(v.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [weak self] h in self?.report(id, h) }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top))
+        }
+
+        func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+        func tableView(_ t: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+
+        func tableView(_ t: NSTableView, viewFor column: NSTableColumn?, row i: Int) -> NSView? {
+            guard rows.indices.contains(i) else { return nil }
+            let kind = NSUserInterfaceItemIdentifier(rows[i].message.kind.rawValue)
+            let cell = t.makeView(withIdentifier: kind, owner: nil) as? HistoryCell ?? HistoryCell(kind)
+            cell.show(rows[i].id, content(rows[i]))
+            return cell
+        }
+
+        func tableView(_ t: NSTableView, heightOfRow i: Int) -> CGFloat {
+            guard rows.indices.contains(i) else { return 1 }
+            return heights[rows[i].id] ?? Self.estimate(rows[i], width: width)
+        }
+
+        // MARK: Höhen
+
+        private func measure(_ row: TimelineRow) -> CGFloat {
+            sizer.rootView = content(row, measuring: true)
+            return max(1, ceil(sizer.sizeThatFits(in: CGSize(width: width, height: 100_000)).height))
+        }
+
+        @discardableResult
+        private func measureMissing(_ range: Range<Int>) -> IndexSet {
+            var done = IndexSet()
+            guard width > 1 else { return done }
+            for i in range.clamped(to: 0..<rows.count) where heights[rows[i].id] == nil {
+                heights[rows[i].id] = measure(rows[i])
+                done.insert(i)
+            }
+            return done
+        }
+
+        /// Restliche Zeilen in kleinen Häppchen nachmessen, vom Sichtbaren aus nach oben – die Oberfläche bleibt flüssig.
+        private func startPump() {
+            pump?.cancel()
+            pump = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(12))
+                    guard let self, !Task.isCancelled, self.pumpOnce() else { return }
+                }
             }
         }
-        .onChange(of: scrollRequest) { _, r in
-            guard let r else { return }
-            if r.animated { withAnimation { position.scrollTo(id: r.id, anchor: .center) } } else { position.scrollTo(id: r.id, anchor: .center) }
+
+        private func pumpOnce() -> Bool {
+            guard width > 1 else { return false }
+            let from = max(0, table.rows(in: table.visibleRect).lowerBound)
+            let order = Array((0..<min(from, rows.count)).reversed()) + Array(min(from, rows.count)..<rows.count)
+            var done = IndexSet()
+            let end = CACurrentMediaTime() + 0.006
+            for i in order where heights[rows[i].id] == nil {
+                heights[rows[i].id] = measure(rows[i])
+                done.insert(i)
+                if CACurrentMediaTime() > end { break }
+            }
+            if done.isEmpty { return false }
+            keepingPlace { table.noteHeightOfRows(withIndexesChanged: done) }
+            return true
         }
+
+        /// Eine Blase meldet ihre echte Höhe. Sammeln und gebündelt übernehmen; eine Zeile, die ständig andere Werte
+        /// meldet, wird nach 12 Änderungen in Folge nicht mehr beachtet.
+        private func report(_ id: String, _ h: CGFloat) {
+            let h = ceil(h)
+            guard h > 1, index[id] != nil, abs((heights[id] ?? 0) - h) > 0.5, reportCount[id, default: 0] < 12 else { return }
+            reported[id] = h
+            guard !reportScheduled else { return }
+            reportScheduled = true
+            DispatchQueue.main.async { [weak self] in self?.applyReports() }
+        }
+
+        private func applyReports() {
+            reportScheduled = false
+            var changed = IndexSet()
+            for (id, h) in reported {
+                guard let i = index[id] else { continue }
+                heights[id] = h
+                reportCount[id, default: 0] += 1
+                changed.insert(i)
+            }
+            reported = [:]
+            guard !changed.isEmpty else { return }
+            keepingPlace { table.noteHeightOfRows(withIndexesChanged: changed) }
+        }
+
+        private func resized(stickToBottom: Bool) {
+            let w = scrollView?.contentSize.width ?? 0
+            guard w > 1 else { return }
+            if abs(w - width) > 0.5 {
+                width = w
+                heights = [:]
+                reported = [:]
+                reportCount = [:]
+                guard !rows.isEmpty else { return }
+                let vis = visibleRange
+                let anchor = captureAnchor()
+                measureMissing((vis.lowerBound - 5)..<(vis.upperBound + 5))
+                withoutAnimation { table.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count)) }
+                if stickToBottom || !positioned { scrollToBottom(animated: false) } else { restore(anchor) }
+                startPump()
+            } else if stickToBottom {
+                scrollToBottom(animated: false)
+            }
+            if !positioned { positionInitially() }
+        }
+
+        private var visibleRange: Range<Int> {
+            let r = table.rows(in: table.visibleRect)
+            return r.length > 0 ? r.location..<(r.location + r.length) : max(0, rows.count - 1)..<rows.count
+        }
+
+        private func withoutAnimation(_ f: () -> Void) {
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            NSAnimationContext.current.allowsImplicitAnimation = false
+            f()
+            NSAnimationContext.endGrouping()
+        }
+
+        /// Höhen/Zeilen ändern, ohne dass sich das Sichtbare verschiebt (unten bleibt unten)
+        private func keepingPlace(_ change: () -> Void) {
+            let bottom = scrollView?.isNearBottom ?? true
+            let anchor = captureAnchor()
+            applying = true
+            withoutAnimation(change)
+            if bottom { scrollToBottom(animated: false) } else { restore(anchor) }
+            applying = false
+        }
+
+        // MARK: Daten übernehmen
+
+        func applyTimeline() {
+            appliedVersion = timeline.version
+            let new = timeline.rows
+            let old = rows
+            let nearBottom = scrollView?.isNearBottom ?? true
+            for id in timeline.changed { heights[id] = nil; reportCount[id] = nil }
+            func take() {
+                rows = new
+                index = Dictionary(new.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+            }
+            textSelection.update(rows: new)
+            guard positioned else {
+                take()
+                table.reloadData()
+                positionInitially()
+                return
+            }
+            let oldIDs = old.map(\.id), newIDs = new.map(\.id)
+            let added = newIDs.count - oldIDs.count
+            let anchor = captureAnchor()
+            applying = true
+            withoutAnimation {
+                if added >= 0 && newIDs.suffix(oldIDs.count).elementsEqual(oldIDs) {
+                    take()                                    // unverändert oder ältere Seite davor
+                    if added > 0 { table.insertRows(at: IndexSet(0..<added), withAnimation: []) }
+                } else if added > 0 && newIDs.prefix(oldIDs.count).elementsEqual(oldIDs) {
+                    take()                                    // neue Einträge unten
+                    measureMissing(oldIDs.count..<newIDs.count)
+                    table.insertRows(at: IndexSet(oldIDs.count..<newIDs.count), withAnimation: [])
+                } else {
+                    take()
+                    table.reloadData()
+                }
+                // sichtbare geänderte Zeilen an Ort und Stelle neu zeichnen, unsichtbare holen sich den Stand beim Anzeigen
+                let vis = visibleRange
+                measureMissing(vis)
+                refreshCells(Set(timeline.changed))
+                let changed = IndexSet(timeline.changed.compactMap { index[$0] })
+                if !changed.isEmpty { table.noteHeightOfRows(withIndexesChanged: changed) }
+            }
+            let newLast = newIDs.last
+            if newLast != oldIDs.last, let newLast, nearBottom || new.last?.mine == true, index[newLast] != nil {
+                applying = false
+                scrollToBottom(animated: true)
+            } else if nearBottom && timeline.change != .prepend {
+                scrollToBottom(animated: false)
+            } else {
+                restore(anchor)
+            }
+            applying = false
+            startPump()
+        }
+
+        private func refreshCells(_ ids: Set<String>) {
+            guard !ids.isEmpty else { return }
+            table.enumerateAvailableRowViews { rv, i in
+                guard self.rows.indices.contains(i), ids.contains(self.rows[i].id), let cell = rv.view(atColumn: 0) as? HistoryCell else { return }
+                cell.show(self.rows[i].id, self.content(self.rows[i]))
+            }
+        }
+
+        private func positionInitially() {
+            guard !positioned, width > 1, timeline.loaded, appliedVersion >= 0, let sv = scrollView else { return }
+            // so viele Zeilen genau messen, wie unten ins Fenster passen; der Rest folgt in Häppchen
+            measureMissing((rows.count - 25)..<rows.count)
+            withoutAnimation { table.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count)) }
+            positioned = true
+            if let id = pendingScroll { pendingScroll = nil; scroll(to: id, animated: false) } else { scrollToBottom(animated: false) }
+            sv.alphaValue = 1
+            startPump()
+            #if DEBUG
+            if let f = ProcessInfo.processInfo.environment["THREAD_STRESS"], !Self.stressed { Self.stressed = true; stress(f) }
+            #endif
+        }
+
+        #if DEBUG
+        private static var stressed = false
+        /// Nur Debug (THREAD_STRESS=<Datei>): bis ganz nach oben scrollen, Fenstergröße mehrfach ändern, nach unten springen;
+        /// schreibt längsten Haupt-Thread-Block und Kontrollen (Zeilen lückenlos, gemeldete Höhe = Zellenhöhe) in die Datei.
+        private func stress(_ file: String) {
+            Task { @MainActor [self] in
+                var log = "", longest = 0.0, over50 = 0, lastTick = CACurrentMediaTime()
+                let beat = Timer(timeInterval: 0.004, repeats: true) { _ in
+                    MainActor.assumeIsolated {
+                        let n = CACurrentMediaTime(); let d = n - lastTick - 0.004; lastTick = n
+                        longest = max(longest, d); if d > 0.05 { over50 += 1 }
+                    }
+                }
+                RunLoop.main.add(beat, forMode: .common)
+                @MainActor func note(_ s: String) {
+                    log += s + String(format: " | Zeilen %d, laengster Block %.0f ms, ueber 50 ms: %d\n", rows.count, longest * 1000, over50)
+                    longest = 0; over50 = 0
+                    try? log.write(toFile: file, atomically: true, encoding: .utf8)
+                }
+                try? await Task.sleep(for: .seconds(3)); note("Leerlauf nach Oeffnen")
+                guard let sv = scrollView, let win = sv.window else { return }
+                let t0 = CACurrentMediaTime()
+                while CACurrentMediaTime() - t0 < 25 {
+                    let y = sv.contentView.bounds.minY
+                    if y <= 0 && !timeline.hasOlder { break }
+                    sv.setOffset(y - 60, animated: false)
+                    try? await Task.sleep(for: .milliseconds(8))
+                }
+                note("Hochscrollen bis Anfang erreicht=\(!timeline.hasOlder)")
+                let f0 = win.frame
+                for w in [900.0, 1500, 1000, 1700, 1100] {
+                    win.setFrame(NSRect(x: f0.minX, y: f0.minY, width: w, height: f0.height), display: true)
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
+                note("Fenstergroesse 5x")
+                scrollToBottom(animated: false)
+                try? await Task.sleep(for: .seconds(2))
+                var bad = 0
+                table.enumerateAvailableRowViews { rv, i in
+                    guard self.rows.indices.contains(i), rv.frame.intersects(self.table.visibleRect) else { return }
+                    if abs(self.measure(self.rows[i]) - rv.frame.height) > 1.5 { bad += 1 }
+                }
+                note("Unten: am Ende=\(sv.isNearBottom), sichtbare Zeilen mit falscher Hoehe=\(bad)")
+                beat.invalidate()
+                log += "FERTIG\n"; try? log.write(toFile: file, atomically: true, encoding: .utf8)
+            }
+        }
+        #endif
+
+        func update(highlight h: String?, selection s: Set<String>?) {
+            guard h != highlight || s != selection else { return }
+            var ids = Set([highlight, h].compactMap { $0 })
+            let toggled = (s == nil) != (selection == nil)
+            if toggled { ids = Set(rows.map(\.id)) } else if s != selection { ids.formUnion((s ?? []).symmetricDifference(selection ?? [])) }
+            highlight = h
+            selection = s
+            if toggled { textSelection.enabled = s == nil }
+            refreshCells(ids)
+        }
+
+        // MARK: Scrollen
+
+        private func scrolled() {
+            guard positioned, !applying, let sv = scrollView, timeline.hasOlder else { return }
+            if sv.contentView.bounds.minY < 2500 { timeline.loadOlder() }
+        }
+
+        private func captureAnchor() -> (id: String, delta: CGFloat)? {
+            guard let clip = scrollView?.contentView else { return nil }
+            let top = clip.bounds.minY + 8
+            let i = table.row(at: NSPoint(x: 4, y: max(0, top)))
+            guard rows.indices.contains(i) else { return nil }
+            return (rows[i].id, table.rect(ofRow: i).minY - clip.bounds.minY)
+        }
+
+        private func restore(_ a: (id: String, delta: CGFloat)?) {
+            guard let a, let i = index[a.id] else { return }
+            scrollView?.setOffset(table.rect(ofRow: i).minY - a.delta, animated: false)
+        }
+
+        func scrollToBottom(animated: Bool) {
+            guard let sv = scrollView else { return }
+            sv.setOffset(.greatestFiniteMagnitude, animated: animated)
+        }
+
+        func scroll(to id: String, animated: Bool) {
+            guard positioned else { pendingScroll = id; return }
+            guard let i = index[id], let sv = scrollView else { return }
+            let done = measureMissing((i - 12)..<(i + 12))
+            if !done.isEmpty { withoutAnimation { table.noteHeightOfRows(withIndexesChanged: done) } }
+            let r = table.rect(ofRow: i)
+            let near = abs(r.midY - sv.contentView.bounds.midY) < 3 * sv.contentView.bounds.height
+            sv.setOffset(r.midY - sv.contentView.bounds.height / 2, animated: animated && near)
+        }
+
+        /// Schätzung für noch nicht gemessene Zeilen
+        static func estimate(_ r: TimelineRow, width: CGFloat) -> CGFloat {
+            let m = r.message
+            var h: CGFloat = (r.compactTop ? 4 : 8) + (r.dayPill != nil ? 41 : 0) + (r.unreadCount != nil ? 38 : 0)
+            h += (m.replyTo != nil ? 50 : 0) + (r.reactions.isEmpty ? 0 : 33)
+            let perLine = max(10, (max(160, min(560, width - 68)) - 24) / 7.2)
+            func lines(_ s: String) -> CGFloat {
+                s.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { $0 + max(1, ceil(CGFloat($1.count) / perLine)) }
+            }
+            switch m.kind {
+            case .text: h += lines(m.body) * 17 + 34
+            case .image, .video: h += 260 + (m.body.isEmpty ? 0 : lines(m.body) * 17 + 6)
+            case .voice: h += 72
+            case .file: h += 82
+            case .location: h += 212
+            case .poll: h += 92 + CGFloat(m.payload.options?.count ?? 2) * 46
+            case .checklist: h += 104 + CGFloat(r.items.count) * 32
+            }
+            return ceil(h)
+        }
+    }
+}
+
+/// Zelle mit SwiftUI-Inhalt; ihre Größe bestimmt allein die Tabelle (keine Rückwirkung aufs Layout).
+final class HistoryCell: NSView {
+    private let host = NSHostingView(rootView: AnyView(EmptyView()))
+
+    init(_ kind: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        identifier = kind
+        host.sizingOptions = []
+        host.safeAreaRegions = []
+        host.autoresizingMask = [.width, .height]
+        host.frame = bounds
+        addSubview(host)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    /// `.id`: wiederverwendete Zellen übernehmen keinen Zustand (geladenes Bild, Hover) des vorigen Eintrags
+    func show(_ id: String, _ v: AnyView) { host.rootView = AnyView(v.id(id)) }
+}
+
+final class HistoryTableView: NSTableView {
+    // Eingabefelder in Blasen (Checkliste) bekommen den Cursor sofort
+    override func validateProposedFirstResponder(_ r: NSResponder, for e: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { false }
+}
+
+final class HistoryScrollView: NSScrollView {
+    /// true = war unten und soll unten bleiben
+    var onResize: ((Bool) -> Void)?
+    private var last: NSSize = .zero
+
+    private var maxOffset: CGFloat { max(-contentInsets.top, (documentView?.frame.height ?? 0) + contentInsets.bottom - contentView.bounds.height) }
+    var isNearBottom: Bool { maxOffset - contentView.bounds.minY < 80 }
+
+    func setOffset(_ y: CGFloat, animated: Bool) {
+        let p = NSPoint(x: 0, y: min(max(-contentInsets.top, y), maxOffset))
+        if animated {
+            NSAnimationContext.runAnimationGroup { c in
+                c.duration = 0.2
+                contentView.animator().setBoundsOrigin(p)
+            }
+        } else {
+            contentView.setBoundsOrigin(p)
+        }
+        reflectScrolledClipView(contentView)
+    }
+
+    override func setFrameSize(_ s: NSSize) {
+        let stick = last == .zero || isNearBottom
+        super.setFrameSize(s)
+        guard s != last else { return }
+        last = s
+        tile()
+        onResize?(stick)
     }
 }
 #endif
