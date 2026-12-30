@@ -25,6 +25,61 @@ function add(el, kids) {
   }
 }
 
+// ---------------- Gerät: Handy-Aufteilung (eine Spalte) und Bedienung mit dem Finger. Dieselbe Abfrage steht in app.css.
+const phoneQuery = matchMedia('(max-width: 760px), (max-height: 500px) and (pointer: coarse)');
+export const isPhone = () => phoneQuery.matches;
+export const onPhoneChange = (fn) => phoneQuery.addEventListener('change', fn);
+export const isTouch = matchMedia('(pointer: coarse)').matches;
+/** Eingabetaste legt ab? Am Handy gibt es kein Umschalt+Enter, dort macht sie ohne eigene Einstellung eine neue Zeile. */
+export const enterSends = () => { const v = localStorage.getItem('ht.enterSends'); return v == null ? !isTouch : v !== '0'; };
+
+/** Sichtbare Höhe an die Bildschirmtastatur anpassen: iOS legt sie über die Seite, statt die Seite zu verkleinern. */
+export function trackKeyboard() {
+  const vv = window.visualViewport; if (!vv || !isTouch) return;
+  const root = document.documentElement;
+  const set = () => {
+    if (vv.scale > 1.05) return;
+    const gone = root.clientHeight - vv.height;   // innerHeight schrumpft unter iOS 26 mit der Tastatur mit
+    // mit Bluetooth-Tastatur zeigt iOS nur die schmale Zusatzleiste (gut 50 px)
+    const open = gone > 120 || (gone > 30 && !!document.activeElement?.matches('input, textarea, [contenteditable]'));
+    root.classList.toggle('kb', open);
+    if (open) { root.style.setProperty('--vh', vv.height + 'px'); root.style.setProperty('--vtop', vv.offsetTop + 'px'); }
+    else { root.style.removeProperty('--vh'); root.style.removeProperty('--vtop'); }
+  };
+  vv.addEventListener('resize', set);
+  vv.addEventListener('scroll', set);
+}
+
+/** Finger-Bedienung: gedrückt halten → long({x, y}), nach rechts wischen → swipe() */
+export function touchable(el, { long, swipe }) {
+  if (!isTouch) return;
+  let x = 0, y = 0, dx = 0, timer = 0, mode = '';
+  const reset = () => { clearTimeout(timer); el.style.transform = ''; el.style.transition = ''; };
+  el.addEventListener('touchstart', (e) => {
+    reset(); mode = ''; dx = 0;
+    if (e.touches.length > 1 || e.target.closest('input, textarea')) { mode = 'off'; return; }
+    x = e.touches[0].clientX; y = e.touches[0].clientY;
+    if (long) timer = setTimeout(() => { mode = 'long'; navigator.vibrate?.(12); long({ x, y }); }, 430);
+  }, { passive: true });
+  el.addEventListener('touchmove', (e) => {
+    if (mode === 'off' || mode === 'long') return;
+    dx = e.touches[0].clientX - x; const dy = e.touches[0].clientY - y;
+    if (Math.hypot(dx, dy) > 9) clearTimeout(timer);
+    // ganz links beginnt die Zurück-Geste des Systems
+    if (!mode && swipe && x > 30 && dx > 12 && dx > Math.abs(dy) * 1.6) mode = 'swipe';
+    else if (!mode && Math.abs(dy) > 12) mode = 'off';
+    if (mode === 'swipe') el.style.transform = `translateX(${Math.max(0, Math.min(72, dx))}px)`;
+  }, { passive: true });
+  el.addEventListener('touchend', (e) => {
+    clearTimeout(timer);
+    if (mode === 'long') e.preventDefault();   // sonst löst das Loslassen noch einen Klick aus
+    if (mode === 'swipe') { reset(); el.style.transition = 'transform .15s'; if (dx > 55) { e.preventDefault(); swipe(); } }
+  });
+  el.addEventListener('touchcancel', () => { mode = 'off'; reset(); });
+}
+/** Kontextmenü-Ereignis eines Fingers (Android)? Das übernimmt touchable(). */
+export const fromFinger = (e) => isTouch && e.pointerType !== 'mouse';
+
 const SVGNS = 'http://www.w3.org/2000/svg';
 // Linien-Symbole (24er Raster)
 const ICONS = {
@@ -247,10 +302,29 @@ export async function sha256Hex(blob) {
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-export function download(blob, name) {
+function saveLink(blob, name) {
   const a = h('a', { href: URL.createObjectURL(blob), download: name });
   document.body.append(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+/** Datei sichern. Am Handy über das Teilen-Menü des Systems (In Dateien/Fotos sichern, öffnen in …), sonst als Download. */
+export async function download(blob, name) {
+  if (isTouch && navigator.canShare) {
+    const f = new File([blob], name, { type: blob.type || 'application/octet-stream' });
+    if (navigator.canShare({ files: [f] })) {
+      try { await navigator.share({ files: [f] }); return; }
+      catch (e) {
+        if (e.name === 'AbortError') return;
+        // Laden hat zu lange gedauert, der Browser will einen frischen Fingertipp
+        const { sheet } = await import('./ui.js');
+        sheet({ title: 'Datei bereit', body: h('p', { style: { margin: 0 } }, name),
+          actions: [{ label: 'Öffnen oder sichern', primary: true, run: () => navigator.share({ files: [f] }).catch((x) => { if (x.name !== 'AbortError') saveLink(blob, name); }) }] });
+        return;
+      }
+    }
+  }
+  saveLink(blob, name);
 }
 
 export async function copyText(t) {

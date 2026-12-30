@@ -1,7 +1,7 @@
 // Blätter/Fenster: neuer Raum, Raum-Infos, Abstimmung, Checkliste, Ort, Weiterleiten, Details, Betrachter,
 // Vorschau vor dem Ablegen, Erinnerungen, Hintergrund, Export.
-import { h, icon, fmtFull, fmtSize, fmtDur, fmtTime, toast, download, colorFor, uuid } from './util.js';
-import { sheet, field, avatar, confirmSheet, promptSheet, menu } from './ui.js';
+import { h, icon, isTouch, fmtFull, fmtSize, fmtDur, fmtTime, toast, download, colorFor, uuid } from './util.js';
+import { sheet, field, avatar, confirmSheet, promptSheet, menu, layers } from './ui.js';
 import { prepareImage, squareAvatar, videoInfo } from './media.js';
 import { previewText } from './chat.js';
 
@@ -257,7 +257,8 @@ export function mediaViewer(st, start, all) {
   const title = h('span', { class: 't' });
   const stage = h('div', { class: 'stage' });
   const cap = h('div', { class: 'cap' });
-  const close = () => { v.remove(); removeEventListener('keydown', onKey, true); stage.querySelector('video')?.pause(); };
+  const layer = { close: () => close() };
+  const close = () => { const k = layers.indexOf(layer); if (k >= 0) layers.splice(k, 1); v.remove(); removeEventListener('keydown', onKey, true); stage.querySelector('video')?.pause(); };
   const v = h('div', { class: 'viewer', role: 'dialog' },
     h('div', { class: 'vh' }, h('button', { onclick: close }, 'Fertig'), title,
       h('button', { title: 'Sichern', onclick: async () => { const m = list[i]; try { download(await st.blobData(m.attachment || m.thumb), m.payload?.filename || (m.kind === 'image' ? 'foto.jpg' : 'video.mp4')); } catch { toast('Laden fehlgeschlagen.'); } } }, icon('download'))),
@@ -298,12 +299,45 @@ export function mediaViewer(st, start, all) {
     if (scale === 1) tx = ty = 0;
     apply();
   }, { passive: false });
-  let drag = null;
-  stage.addEventListener('pointerdown', (e) => { if (scale > 1 && e.target.tagName === 'IMG') { drag = { x: e.clientX - tx, y: e.clientY - ty }; e.target.setPointerCapture(e.pointerId); } });
-  stage.addEventListener('pointermove', (e) => { if (drag) { tx = e.clientX - drag.x; ty = e.clientY - drag.y; apply(); } });
-  stage.addEventListener('pointerup', () => { drag = null; });
+  // Ein Finger/Maus: vergrößertes Bild schieben, sonst wischen (links/rechts blättern, runter schließen); zwei Finger: vergrößern
+  const pts = new Map();
+  let g = null;
+  const begin = () => {
+    const p = [...pts.values()];
+    g = p.length === 2 ? { pinch: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) || 1, scale, tx, ty, cx: (p[0].x + p[1].x) / 2, cy: (p[0].y + p[1].y) / 2 }
+      : p.length === 1 ? { x: p[0].x, y: p[0].y, tx, ty, swipe: scale === 1 } : null;
+  };
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button, video') || (e.pointerType === 'mouse' && scale === 1)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    stage.setPointerCapture(e.pointerId);
+    begin();
+  });
+  stage.addEventListener('pointermove', (e) => {
+    if (!g || !pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const p = [...pts.values()];
+    if (g.pinch && p.length === 2) {
+      scale = Math.min(8, Math.max(1, g.scale * Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) / g.pinch));
+      const r = stage.getBoundingClientRect(), ox = g.cx - r.left - r.width / 2, oy = g.cy - r.top - r.height / 2, k = scale / g.scale;
+      tx = ox - (ox - g.tx) * k + (p[0].x + p[1].x) / 2 - g.cx; ty = oy - (oy - g.ty) * k + (p[0].y + p[1].y) / 2 - g.cy;
+    } else if (!g.pinch) { tx = g.tx + e.clientX - g.x; ty = g.ty + e.clientY - g.y; if (g.swipe && Math.abs(tx) > Math.abs(ty)) ty = 0; else if (g.swipe) tx = 0; }
+    apply();
+  });
+  const end = (e) => {
+    if (!pts.delete(e.pointerId) || !g) return;
+    const one = !g.pinch && g.swipe, dx = tx, dy = ty;
+    begin();
+    if (scale === 1) { tx = ty = 0; apply(); }
+    if (!one || e.type === 'pointercancel') return;
+    if (dy > 90) close(); else if (dx < -60) go(1); else if (dx > 60) go(-1);
+  };
+  stage.addEventListener('pointerup', end);
+  stage.addEventListener('pointercancel', end);
   addEventListener('keydown', onKey, true);
+  document.activeElement?.blur?.();
   document.body.append(v);
+  layers.push(layer);
   show();
 }
 
@@ -326,7 +360,7 @@ export function composeSheet(st, roomId, files, replyTo, done) {
       x.video ? icon('play') : h('img', { src: x.url }))));
     strip.classList.toggle('hidden', items.length < 2);
     s.buttons[0].textContent = items.length > 1 ? `Ablegen (${items.length})` : 'Ablegen';
-    caption.focus();
+    if (!isTouch) caption.focus();
   };
   const s = sheet({ title: 'Vorschau', wide: true, body: h('div', null, stageEl, strip, h('div', { class: 'field', style: { marginTop: '10px' } }, caption)),
     onClose: () => items.forEach((x) => URL.revokeObjectURL(x.url)),
@@ -406,8 +440,10 @@ export function checkReminders(st, openRoom) {
   for (const r of due) {
     const room = st.rooms.get(r.room);
     if ('Notification' in window && Notification.permission === 'granted') {
-      const n = new Notification('Erinnerung: ' + (room?.title || 'HomeThread'), { body: r.text, tag: 'rem-' + r.id });
-      n.onclick = () => { focus(); openRoom(r.room, r.id); };
+      try {
+        const n = new Notification('Erinnerung: ' + (room?.title || 'HomeThread'), { body: r.text, tag: 'rem-' + r.id });
+        n.onclick = () => { focus(); openRoom(r.room, r.id); };
+      } catch { /* Handy-Browser: nur der Hinweis unten */ }
     }
     toast('⏰ ' + (room?.title || '') + ': ' + r.text, 6000);
   }

@@ -400,6 +400,14 @@ export class Store extends EventTarget {
     removeEventListener('online', this.onOnline);
   }
 
+  /** Zurück aus dem Hintergrund (Handy): die wartende Anfrage ist dort oft unbemerkt gestorben – neu aufbauen, sofort abgleichen */
+  wake() {
+    if (this.stopped) return;
+    this.watchAbort?.abort();
+    this.syncSoon();
+    this.watch();
+  }
+
   setState(s) { if (this.state !== s) { this.state = s; this.dispatchEvent(new Event('state')); } }
 
   syncSoon() {
@@ -587,8 +595,9 @@ export class Store extends EventTarget {
 
   // Sofort-Abgleich: wartende Anfrage, der Server antwortet, sobald es Neues gibt
   async watch() {
+    const run = this.watchRun = (this.watchRun || 0) + 1;   // eine neuere Warteschleife löst diese ab
     let failures = 0;
-    while (!this.stopped) {
+    while (!this.stopped && run === this.watchRun) {
       this.watchAbort = new AbortController();
       const started = Date.now(), since = this.cursor;
       try {
@@ -603,7 +612,7 @@ export class Store extends EventTarget {
           if (Date.now() - started < 1000) await sleep(5000);
         }
       } catch (e) {
-        if (this.stopped || e.name === 'AbortError') return;
+        if (this.stopped || run !== this.watchRun || e.name === 'AbortError') return;
         if (e instanceof ApiError && e.code === 'unauthorized') return;
         failures++;
         await sleep(Math.min(30000, 2000 * failures));

@@ -1,6 +1,6 @@
 // Chat-Ansicht: Kopf, angeheftete Einträge, Verlauf (alle Eintragsarten), Eingabe, Mehrfachauswahl.
-import { h, icon, richText, fmtTime, fmtDay, dayKey, fmtDur, fmtSize, largeEmojiCount, colorFor, debounce, toast, copyText, download, isDark } from './util.js';
-import { avatar, menu, closeMenu, confirmSheet, emojiPicker, QUICK_REACTIONS, promptSheet } from './ui.js';
+import { h, icon, richText, fmtTime, fmtDay, dayKey, fmtDur, fmtSize, largeEmojiCount, colorFor, debounce, toast, copyText, download, isDark, isPhone, isTouch, enterSends, touchable, fromFinger } from './util.js';
+import { avatar, menu, closeMenu, confirmSheet, emojiPicker, QUICK_REACTIONS, promptSheet, sheet } from './ui.js';
 import { Recorder, drawWave, extOf } from './media.js';
 import * as S from './sheets.js';
 
@@ -39,9 +39,12 @@ export class ChatView {
     this.timeline = h('div', { class: 'timeline', tabindex: -1 });
     this.bottom = h('div');
     this.el.append(this.head, this.pinbar, this.findbar, this.timeline, this.bottom);
-    this.onChange = debounce(() => this.refresh(), 40);
+    this.onChange = debounce(() => { if (Date.now() - (this.scrolledAt || 0) < 200) this.onChange(); else this.refresh(); }, 40);
     store.addEventListener('change', this.onChange);
-    this.timeline.addEventListener('scroll', () => this.onScroll());
+    this.timeline.addEventListener('scroll', () => { this.scrolledAt = isTouch ? Date.now() : 0; this.onScroll(); }, { passive: true });
+    // Tastatur auf/zu, Drehen: unten bleibt unten
+    this.sizeWatch = new ResizeObserver(() => { this.seenHeight = this.timeline.clientHeight; if (this.atBottom) this.scrollToBottom(); });
+    this.sizeWatch.observe(this.timeline);
     this.setupDrop();
     this.reminderTimer = setInterval(() => S.checkReminders(store, openRoom), 30000);
   }
@@ -50,6 +53,7 @@ export class ChatView {
     this.st.removeEventListener('change', this.onChange);
     this.recorder?.cancel();
     clearInterval(this.reminderTimer);
+    this.sizeWatch.disconnect();
     this.saveDraft();
   }
 
@@ -59,7 +63,7 @@ export class ChatView {
     this.refresh(true);
     if (this.jumpTo) { this.jump(this.jumpTo); this.jumpTo = null; }
     else this.scrollToBottom();
-    this.input?.focus();
+    if (!isTouch) this.input?.focus();   // am Handy erst lesen, die Tastatur kommt beim Antippen
     this.st.markRead(this.roomId);
   }
 
@@ -78,7 +82,7 @@ export class ChatView {
       h('div', { class: 'who', onclick: () => S.roomInfoSheet(st, r.id, { onLeave: () => this.onClose(), onJump: (id) => this.jump(id) }) },
         h('div', { class: 't ell' }, r.title), h('div', { class: 's ell' }, sub)),
       h('button', { class: 'icon-btn', title: 'Im Chat suchen (Strg+F)', onclick: () => this.openFind() }, icon('search')),
-      h('button', { class: 'icon-btn', title: 'Chat-Infos', onclick: () => S.roomInfoSheet(st, r.id, { onLeave: () => this.onClose(), onJump: (id) => this.jump(id) }) }, icon('info')),
+      h('button', { class: 'icon-btn wide-only', title: 'Chat-Infos', onclick: () => S.roomInfoSheet(st, r.id, { onLeave: () => this.onClose(), onJump: (id) => this.jump(id) }) }, icon('info')),
       h('button', { class: 'icon-btn', title: 'Mehr', onclick: (e) => this.chatMenu(e.currentTarget) }, icon('more')));
   }
 
@@ -147,12 +151,13 @@ export class ChatView {
     inp.focus();
     if (this.findQuery) run();
   }
-  closeFind() { this.findQuery = ''; this.findHits = []; this.findbar.replaceChildren(); this.refresh(); this.input?.focus(); }
+  closeFind() { this.findQuery = ''; this.findHits = []; this.findbar.replaceChildren(); this.refresh(); if (!isTouch) this.input?.focus(); }
 
   // ---------------------------------------------------------------- Verlauf
   onScroll() {
     const t = this.timeline;
-    this.atBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 90;
+    // Höhe ändert sich gerade (Tastatur): nicht als Hochscrollen werten, sizeWatch rückt gleich nach
+    if (!(this.atBottom && t.clientHeight !== this.seenHeight)) this.atBottom = t.scrollHeight - t.scrollTop - t.clientHeight < 90;
     if (t.scrollTop < 200 && this.hasOlder && !this.loadingOlder) this.loadOlder();
     if (this.atBottom) this.st.markRead(this.roomId);
   }
@@ -256,8 +261,9 @@ export class ChatView {
         h('button', { title: 'Mehr', onclick: (e) => { e.stopPropagation(); this.messageMenu(m, e.currentTarget); } }, icon('chev'))));
       b.addEventListener('contextmenu', (e) => {
         if (window.getSelection()?.toString()) return;  // markierter Text: Browser-Menü (Kopieren)
-        e.preventDefault(); this.messageMenu(m, { x: e.clientX, y: e.clientY });
+        e.preventDefault(); if (!fromFinger(e)) this.messageMenu(m, { x: e.clientX, y: e.clientY });
       });
+      touchable(b, { long: (at) => this.messageMenu(m, at), swipe: () => this.setReply(m) });
       b.addEventListener('dblclick', (e) => {
         const q = localStorage.getItem('ht.quickReaction') ?? '👍';
         if (!q || e.target.closest('a,button,input,canvas,.thumb')) return;
@@ -307,7 +313,7 @@ export class ChatView {
       case 'image':
       case 'video': {
         const frag = h('div');
-        const maxW = 320;
+        const maxW = isPhone() ? Math.min(320, Math.round(innerWidth * 0.76)) : 320;
         let w = p.w || 320, hh = p.h || 240;
         const s = Math.min(1, maxW / w, 360 / hh);
         w = Math.max(120, Math.round(w * s)); hh = Math.max(90, Math.round(hh * s));
@@ -357,7 +363,7 @@ export class ChatView {
       const b = await this.st.blobData(m.attachment);
       const p = m.payload || {};
       const mime = p.mime || b.type;
-      if (/^(application\/pdf|text\/plain|image\/)/.test(mime)) {
+      if (!isTouch && /^(application\/pdf|text\/plain|image\/)/.test(mime)) {
         const u = URL.createObjectURL(new Blob([b], { type: mime }));
         window.open(u, '_blank', 'noopener');
         setTimeout(() => URL.revokeObjectURL(u), 60000);
@@ -484,6 +490,7 @@ export class ChatView {
     menu([
       { label: 'Darauf antworten', icon: 'reply', run: () => this.setReply(m) },
       text ? { label: 'Text kopieren', icon: 'copy', run: async () => { if (await copyText(m.body)) toast('Kopiert'); } } : null,
+      text && isTouch ? { label: 'Text auswählen …', icon: 'edit', run: () => sheet({ title: 'Text auswählen', body: h('div', { class: 'select-text' }, m.body) }) } : null,
       { label: 'Weiterleiten …', icon: 'forward', run: () => S.forwardSheet(st, [m], (r) => toast(`Weitergeleitet an „${r.title}“`)) },
       { label: st.starred(m.id) ? 'Nicht mehr merken' : 'Merken', icon: 'star', run: () => st.toggleStar(m) },
       { label: m.pinned ? 'Nicht mehr anheften' : 'Anheften', icon: 'pin', run: () => st.togglePin(m) },
@@ -522,15 +529,15 @@ export class ChatView {
         h('button', { class: 'btn', disabled: !n, onclick: async () => {
           const t = this.selectedMessages().map((m) => `[${new Date(m.created_at * 1000).toLocaleString('de-DE')}] ${st.userName(m.author_id)}: ${previewText(st, m)}`).join('\n');
           if (await copyText(t)) toast('Kopiert');
-        } }, icon('copy'), ' Kopieren'),
-        h('button', { class: 'btn', disabled: !n, onclick: () => S.forwardSheet(st, this.selectedMessages(), (r) => { toast(`Weitergeleitet an „${r.title}“`); this.endSelection(); }) }, icon('forward'), ' Weiterleiten'),
+        } }, icon('copy'), h('span', { class: 'lbl' }, ' Kopieren')),
+        h('button', { class: 'btn', disabled: !n, onclick: () => S.forwardSheet(st, this.selectedMessages(), (r) => { toast(`Weitergeleitet an „${r.title}“`); this.endSelection(); }) }, icon('forward'), h('span', { class: 'lbl' }, ' Weiterleiten')),
         h('button', { class: 'btn danger', disabled: !n, onclick: async () => {
           const list = this.selectedMessages().filter((m) => m.author_id === st.me || st.members.get(m.room_id + '|' + st.me)?.role === 'owner');
           if (await confirmSheet(`${list.length} Einträge auf allen Geräten löschen?`, 'Das lässt sich nicht rückgängig machen.')) {
             for (const m of list) await st.deleteMessage(m);
             this.endSelection();
           }
-        } }, icon('trash'), ' Löschen')));
+        } }, icon('trash'), h('span', { class: 'lbl' }, ' Löschen'))));
       return;
     }
     if (this.recorder) { this.renderRecording(); return; }
@@ -544,7 +551,7 @@ export class ChatView {
     const ta = h('textarea', { rows: 1, placeholder: 'Neue Nachricht…', 'aria-label': 'Nachricht' });
     ta.value = this.editing ? this.editing.body : (this.inputValue ?? st.draft(this.roomId));
     this.input = ta;
-    const sendBtn = h('button', { class: 'cbtn send', title: 'Ablegen', onclick: () => this.send() }, icon('send'));
+    const sendBtn = h('button', { class: 'cbtn send', title: 'Ablegen', onmousedown: (e) => e.preventDefault(), onclick: () => this.send() }, icon('send'));   // Tastatur bleibt offen
     const micBtn = h('button', { class: 'cbtn', title: 'Sprachnotiz aufnehmen', onclick: () => this.startRecording() }, icon('mic'));
     const update = () => {
       ta.style.height = 'auto';
@@ -554,6 +561,7 @@ export class ChatView {
       micBtn.classList.toggle('hidden', !empty);
       this.updateMentions();
     };
+    this.inputChanged = update;
     ta.addEventListener('input', () => { update(); if (!this.editing) this.draftSave(); });
     ta.addEventListener('keydown', (e) => this.onKey(e));
     ta.addEventListener('paste', (e) => this.onPaste(e));
@@ -576,10 +584,10 @@ export class ChatView {
   saveDraft() { if (this.input && !this.editing) this.st.setDraft(this.roomId, this.input.value); }
 
   onKey(e) {
-    const enterSends = localStorage.getItem('ht.enterSends') !== '0';
+    const direct = enterSends();
     if (e.key === 'Enter' && !e.isComposing) {
       if (this.mentionHits?.length && !e.shiftKey) { e.preventDefault(); this.pickMention(this.mentionHits[0]); return; }
-      if ((enterSends && !e.shiftKey) || (!enterSends && (e.ctrlKey || e.metaKey))) { e.preventDefault(); this.send(); }
+      if ((direct && !e.shiftKey) || (!direct && (e.ctrlKey || e.metaKey))) { e.preventDefault(); this.send(); }
     } else if (e.key === 'Escape') {
       if (this.replyTo || this.editing) { e.preventDefault(); e.stopPropagation(); this.cancelReplyEdit(); }
     } else if (e.key === 'ArrowUp' && !this.input.value && !this.editing) {
@@ -610,7 +618,8 @@ export class ChatView {
     const reply = this.replyTo?.id || null;
     this.replyTo = null; this.inputValue = '';
     this.st.setDraft(this.roomId, '');
-    this.renderBottom(); this.input.focus();
+    if (reply) this.renderBottom(); else { this.input.value = ''; this.inputChanged(); }
+    this.input.focus();
     this.atBottom = true;
     await this.st.addMessage(this.roomId, 'text', { body: t, replyTo: reply });
   }

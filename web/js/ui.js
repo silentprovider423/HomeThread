@@ -1,5 +1,5 @@
 // Gemeinsame Bausteine: Avatar, Kontextmenü, Blätter (Dialoge), Rückfragen, Emoji-Auswahl.
-import { h, icon, colorFor, initials } from './util.js';
+import { h, icon, colorFor, initials, isPhone, isTouch } from './util.js';
 
 export function avatar(store, { title, key, blob, size = 46, person = false, badge = 0 }) {
   const c = colorFor(key || title);
@@ -8,19 +8,20 @@ export function avatar(store, { title, key, blob, size = 46, person = false, bad
   if (person && !title) el.append(icon('user'));
   else el.append(initials(title));
   if (blob && store) {
-    store.blobURL(blob).then((u) => { if (u) { el.textContent = ''; el.append(h('img', { src: u, alt: '' })); if (badge) el.append(h('span', { class: 'badge' }, badge)); } }).catch(() => {});
+    store.blobURL(blob).then((u) => { if (u) { el.textContent = ''; el.append(h('img', { src: u, alt: '' })); if (badge) el.append(h('span', { class: 'badge' }, badge > 99 ? '99+' : badge)); } }).catch(() => {});
   }
   if (badge) el.append(h('span', { class: 'badge' }, badge > 99 ? '99+' : badge));
   return el;
 }
 
 // ---------------- Kontextmenü
-let openMenu = null;
-export function closeMenu() { openMenu?.remove(); openMenu = null; }
+let openMenu = null, menuBack = null;
+export function closeMenu() { openMenu?.remove(); menuBack?.remove(); openMenu = menuBack = null; }
 addEventListener('keydown', (e) => { if (e.key === 'Escape' && openMenu) { e.stopPropagation(); closeMenu(); } }, true);
-addEventListener('mousedown', (e) => { if (openMenu && !openMenu.contains(e.target)) closeMenu(); }, true);
-addEventListener('blur', closeMenu);
-addEventListener('resize', closeMenu);
+addEventListener('mousedown', (e) => { if (openMenu && !menuBack && !openMenu.contains(e.target)) closeMenu(); }, true);
+// am Handy ändert schon die Tastatur Größe und Fokus; dort schließt der Hintergrund
+addEventListener('blur', () => { if (!menuBack) closeMenu(); });
+addEventListener('resize', () => { if (!menuBack) closeMenu(); });
 
 /** items: [{label, icon, run, danger}|'-'|{node}] ; at: {x,y} oder Element */
 export function menu(items, at, head) {
@@ -33,6 +34,14 @@ export function menu(items, at, head) {
     if (it.node) { m.append(it.node); continue; }
     m.append(h('button', { class: 'mi' + (it.danger ? ' danger' : ''), role: 'menuitem',
       onclick: (e) => { e.stopPropagation(); closeMenu(); it.run(); } }, it.icon ? icon(it.icon) : null, it.label));
+  }
+  if (isPhone()) {
+    document.activeElement?.blur?.();
+    menuBack = h('div', { class: 'menu-back', onclick: closeMenu });
+    m.classList.add('bottom');
+    document.body.append(menuBack, m);
+    openMenu = m;
+    return m;
   }
   document.body.append(m);
   let x, y;
@@ -47,6 +56,15 @@ export function menu(items, at, head) {
 
 // ---------------- Blätter
 const sheets = [];
+/** weitere Vollbild-Ebenen (Foto-Betrachter): {close} */
+export const layers = [];
+/** oberste Ebene schließen (Zurück-Taste/-Geste); true = es war eine offen */
+export function closeTop() {
+  if (openMenu) { closeMenu(); return true; }
+  const top = layers[layers.length - 1] || sheets[sheets.length - 1];
+  top?.close();
+  return !!top;
+}
 addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && sheets.length && !openMenu) { e.preventDefault(); sheets[sheets.length - 1].close(); }
 });
@@ -78,10 +96,15 @@ export function sheet({ title, body, actions = [], wide = false, onClose, cancel
     s.append(foot);
   }
   ov.append(s);
-  ov.addEventListener('mousedown', (e) => { if (e.target === ov) api.close(); });
+  // erst beim Loslassen schließen, sonst trifft der Fingertipp noch das, was darunter liegt
+  let down = false;
+  ov.addEventListener('mousedown', (e) => { down = e.target === ov; });
+  ov.addEventListener('click', (e) => { if (down && e.target === ov) api.close(); });
   document.body.append(ov);
   sheets.push(api);
   const first = () => s.querySelector('input:not([type=checkbox]):not([type=file]), textarea, select');
+  // am Handy nicht sofort die Tastatur über das Blatt schieben
+  if (isTouch) { document.activeElement?.blur?.(); return api; }
   first()?.focus();
   setTimeout(() => { if (!s.contains(document.activeElement)) first()?.focus(); }, 30);
   return api;
@@ -101,6 +124,7 @@ export function promptSheet(title, label, value = '', { multiline = false, place
     const inp = multiline ? h('textarea', { rows: 5, value, placeholder }) : h('input', { type: 'text', value, placeholder });
     const s = sheet({ title, body: h('label', { class: 'field' }, h('span', null, label), inp), onClose: () => res(out),
       actions: [{ label: 'Sichern', primary: true, run: () => { out = inp.value; } }] });
+    inp.focus();
     if (!multiline) inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { out = inp.value; s.close(); } });
   });
 }
@@ -133,7 +157,7 @@ export function emojiPicker(onPick, recentKey = 'ht.emoji.recent') {
     body.append(h('div', { class: 'sec-title' }, name),
       h('div', { class: 'emoji-grid' }, [...new Set(list)].map((e) => h('button', { onclick: () => pick(e), title: e }, e))));
   }
-  body.append(h('p', { class: 'muted small' }, 'Alle Emoji: Windows-Taste + Punkt (.) im Eingabefeld.'));
+  if (!isTouch) body.append(h('p', { class: 'muted small' }, 'Alle Emoji: Windows-Taste + Punkt (.) im Eingabefeld.'));
   const s = sheet({ title: 'Emoji', body });
   return s;
 }

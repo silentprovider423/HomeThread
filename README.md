@@ -96,7 +96,7 @@ Everything is stored on the device first (offline-first) and synced with a small
 
 ## Web app (Windows, Linux, any browser)
 
-The server also serves a full web version under `/app/` (for example `https://thread.example.com/app/`) – same account, same data, same instant sync as on iPhone and Mac. Sign in with username, password and authenticator code; the browser keeps the session as its own device (sign it out under Settings › Devices). Everything is stored in the browser first (IndexedDB), works offline and syncs when the connection is back.
+The server also serves a full web version under `/app/` (for example `https://thread.example.com/app/`) – same account, same data, same instant sync as on iPhone and Mac. Sign in with username, password and authenticator code; the browser keeps the session as its own device (sign it out under Settings › Devices). Everything is stored in the browser first (IndexedDB), works offline and syncs when the connection is back. On phones and tablets it switches to a touch layout (one column, bottom bar, long press for the menu, swipe right to reply) and can be added to the home screen.
 
 It covers chats and groups, text with links and formatting, photos and videos (preview with captions, viewer with zoom), files, voice notes (record and play), locations, polls, checklists, replies, reactions, stars, pins, editing with history, forwarding, multi-select, entry links, details, read aloud, reminders, search, room info with members, archive, wallpaper, export, devices and password change. In Edge or Chrome you can install it as its own window ("Install this site as an app").
 
